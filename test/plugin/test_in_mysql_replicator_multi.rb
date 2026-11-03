@@ -127,4 +127,39 @@ class MysqlReplicatorMultiInputTest < Test::Unit::TestCase
     assert_equal(1, logs('error').grep(/skipped 1 rows without the primary key/).size)
     assert_equal(1, logs('error').grep(/Lost connection/).size)
   end
+
+  # previous_id was carried over from the last row of the previous poll, so the first row of a poll was compared with
+  # it, and the rows before the first row were never looked at.
+  def test_deleted_first_row_is_detected
+    _, second, third = run_polls(setting, users(1, 2, 3), users(2, 3), users(2, 3))
+    assert_equal([1], deletes(second))
+    assert_equal([], third)
+  end
+
+  def test_deleted_first_row_is_detected_with_loose_delete
+    _, second = run_polls(setting('enable_loose_delete' => 1), users(1, 2, 3), users(2, 3))
+    assert_equal([1], deletes(second))
+  end
+
+  # The rows after the last row were looked at only at the first row of the next poll.
+  def test_deleted_last_row_is_detected_in_the_same_poll
+    _, second = run_polls(setting, users(1, 2, 3), users(1, 2))
+    assert_equal([3], deletes(second))
+  end
+
+  # With enable_retry, a poll that fails after some rows must not make the next poll take the rows after them as
+  # deleted.
+  def test_poll_that_fails_in_the_middle_does_not_delete_the_rest
+    failing = -> { Enumerator.new {|y| users(1, 2, 3).each {|row| y << row }; raise Mysql2::Error, 'Lost connection to MySQL server during query' } }
+    _, second, third = run_polls(setting('enable_retry' => 1), users(1, 2, 3, 4, 5), failing, users(1, 2, 3, 4, 5))
+    assert_equal([], second)
+    assert_equal([], third)
+  end
+
+  # A JOIN can give the same primary key twice in a row. The first row of the pair was compared with the second as
+  # "the same id", which took every other row of hash_tables as deleted.
+  def test_duplicate_primary_keys_do_not_delete_the_other_rows
+    _, second = run_polls(setting, users(1, 2, 3), users(1, 2, 2, 3))
+    assert_equal([], second)
+  end
 end
