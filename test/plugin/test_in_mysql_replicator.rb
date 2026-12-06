@@ -217,4 +217,28 @@ class MysqlReplicatorInputTest < Test::Unit::TestCase
     assert_equal [['replicator.users.update.id', {'id' => 1, 'ts' => '2026-01-01T00:00:00.200000+09:00', 'price' => '1.5', 'day' => '2026-01-01',
                                    'items' => [{'price' => '12'}]}]], polls[1]
   end
+
+  KEY_CONFIG = %[
+    tag   replicator.events.${event}.${primary_key}
+    query SELECT ts, price, name FROM events
+    primary_key ts,price
+  ]
+
+  def key_row(sec, price)
+    {'ts' => Time.new(2026, 1, 1, 0, 0, Rational(sec * 1_000_000 + 100_000, 1_000_000), '+09:00'), 'price' => BigDecimal(price), 'name' => 'x'}
+  end
+
+  # With iso8601, a delete has the key in the form of the insert, so that both reach the same document (the _id in
+  # Elasticsearch is the values of the key joined by ",").
+  def test_value_format_iso8601_deletes_with_the_key_of_the_insert
+    first, second = run_polls(KEY_CONFIG + "value_format iso8601\n", [key_row(0, '1.50'), key_row(1, '2.50')], [key_row(1, '2.50')])
+    assert_equal [['replicator.events.delete.ts,price', {'ts' => '2026-01-01T00:00:00.100000+09:00', 'price' => '1.5'}]], second
+    assert_equal first[0][1].values_at('ts', 'price'), second[0][1].values_at('ts', 'price')
+  end
+
+  # The default sends the key of a delete as mysql2 gives it, as before.
+  def test_value_format_to_s_deletes_with_the_key_as_mysql2_gives_it
+    _, second = run_polls(KEY_CONFIG, [key_row(0, '1.50'), key_row(1, '2.50')], [key_row(1, '2.50')])
+    assert_equal [['replicator.events.delete.ts,price', key_row(0, '1.50').slice('ts', 'price')]], second
+  end
 end

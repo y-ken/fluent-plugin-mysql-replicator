@@ -118,6 +118,9 @@ module Fluent::Plugin
             hash_delete_by_list(table_hash, deleted_ids)
             deleted_ids.each do |id|
               tag = format_tag(@tag, {:event => :delete})
+              # With iso8601, the key is sent in the form of the insert, so that the delete reaches the same document.
+              # The default sends it as mysql2 gives it, as before. The deletes are found from the keys as mysql2 gives them.
+              id = id.map {|v| v.is_a?(Time) || v.is_a?(Date) || v.is_a?(BigDecimal) ? format_value(v) : v } if @value_format == :iso8601
               emit_record(tag, Hash[@primary_key.zip(id)])
             end
           end

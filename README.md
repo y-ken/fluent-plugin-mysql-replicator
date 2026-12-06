@@ -324,7 +324,9 @@ more than the restart does.
 
 A primary key of such a column changes its form too, and with it the Elasticsearch
 `_id`, so the documents sent before the change stay next to the new ones. Do not
-change `value_format` for such a table without indexing it again.
+change `value_format` for such a table without indexing it again. With `iso8601`,
+`mysql_replicator` sends the date, time and `DECIMAL` values of the key of a
+delete in the same form as those of the insert.
 
 ## Output example
 
