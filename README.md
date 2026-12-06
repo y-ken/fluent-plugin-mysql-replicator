@@ -338,6 +338,16 @@ See the tutorial at [Tutorial-mysql_replicator_multi.md](https://github.com/y-ke
 * Best suited to replicating whole tables.
 * Nested documents are supported via a `${...}` placeholder sub-query (see *Nested documents* above).
 
+**Primary key**
+
+A row whose primary key does not read back the same from `setting_query_pk` of
+`hash_tables` is not sent, and such rows are logged once for each poll: a key that
+is not an integer (such as `0012`, `abc` or `1.5`), or that is out of the range of
+the type of `setting_query_pk`. The type is read when the plugin starts: `INT` in
+`setup_mysql_replicator_multi.sql`, and a column changed to `BIGINT` takes larger
+keys. If the type cannot be read, a warning is logged and the range is not checked.
+A numeric string, such as `12` from a `VARCHAR` column, is sent.
+
 **Examples**
 
 * [mysql_multi_table_to_elasticsearch.md](https://github.com/y-ken/fluent-plugin-mysql-replicator/blob/master/example/mysql_multi_table_to_elasticsearch.md)

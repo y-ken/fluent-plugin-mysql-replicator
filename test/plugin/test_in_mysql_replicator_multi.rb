@@ -98,14 +98,69 @@ class MysqlReplicatorMultiInputTest < Test::Unit::TestCase
   # to hash_tables for them; they are logged once for each poll, with one of the keys. The rows around them are
   # replicated as before.
   def test_rows_whose_primary_key_is_not_an_integer_are_logged_and_not_sent
-    hash_tables = FakeHashTables.new
+    hash_tables = HashTablesWithKeyType.new('int', 'int(11)')
     bad = [{'id' => '0012', 'name' => 'x'}, {'id' => 'abc', 'name' => 'y'}, {'id' => '1.5', 'name' => 'z'}, {'id' => BigDecimal('12'), 'name' => 'w'}]
     first, second = run_polls(setting, users(-1, 1) + bad + users(3), users(-1, 1) + bad + users(4), hash_tables: hash_tables)
     assert_equal([[-1, 'insert'], [1, 'insert'], [3, 'insert']], first.map {|tag, record| [record['id'], tag[/insert|update|delete/]] })
     assert_equal([[4, 'insert'], [3, 'delete']], second.map {|tag, record| [record['id'], tag[/insert|update|delete/]] })
     assert_equal([['users', -1], ['users', 1], ['users', 4]], hash_tables.rows.keys)
-    skipped = logs('error').grep(/not an integer/)
+    skipped = logs('error').grep(/does not read back the same/)
     assert_equal(2, skipped.size)
-    assert_match(/mysql_replicator_multi: skipped 4 rows whose primary key is not an integer \(setting_query_pk of hash_tables is INT\), such as "0012"\. :setting_name=>users :primary_key=>id$/, skipped.first)
+    assert_match(/mysql_replicator_multi: skipped 4 rows whose primary key does not read back the same from setting_query_pk of hash_tables \(not an integer, or out of the range of its type\), such as "0012"\. :setting_name=>users :primary_key=>id$/, skipped.first)
+  end
+
+  # With enable_retry 0, an error in the middle of the rows leaves the poll, and the rows skipped before it are
+  # logged all the same.
+  def test_rows_whose_primary_key_is_not_an_integer_are_logged_when_the_read_fails_after_them
+    table = Enumerator.new do |rows|
+      rows << {'id' => 'abc', 'name' => 'x'}
+      raise Mysql2::Error, 'Lost connection to MySQL server during query'
+    end
+    run_polls(setting, table)
+    assert_equal(1, logs('error').grep(/skipped 1 rows whose primary key does not read back the same/).size)
+    assert_equal(1, logs('error').grep(/Lost connection/).size)
+  end
+
+  # hash_tables whose setting_query_pk has the type that information_schema.COLUMNS gives (none for nil).
+  class HashTablesWithKeyType < FakeHashTables
+    def initialize(data_type, column_type)
+      super()
+      @column = data_type && {'data_type' => data_type, 'column_type' => column_type}
+    end
+
+    def call(sql)
+      return [@column].compact if sql.include?('information_schema.COLUMNS')
+      super
+    end
+  end
+
+  # The range of the keys is that of the type of setting_query_pk, so a key that the column cannot hold is skipped as
+  # "0012" is, and a column widened to BIGINT takes the keys beyond INT.
+  data('int', ['int', 'int(11)', [-2147483648, 2147483647], [-2147483649, 2147483648]])
+  data('bigint', ['bigint', 'bigint', [-9223372036854775808, 2147483648, 9223372036854775807], [9223372036854775808]])
+  data('bigint unsigned', ['bigint', 'bigint unsigned', [0, 18446744073709551615], [-1, 18446744073709551616]])
+  def test_keys_out_of_the_range_of_setting_query_pk_are_logged_and_not_sent(data)
+    data_type, column_type, sent, skipped = data
+    first, = run_polls(setting, users(*(sent + skipped).sort), hash_tables: HashTablesWithKeyType.new(data_type, column_type))
+    assert_equal(sent, first.map {|_, record| record['id'] })
+    assert_equal(1, logs('error').grep(/skipped #{skipped.size} rows whose primary key does not read back the same/).size)
+    assert_empty(logs('warn').grep(/not checked against the range/))
+  end
+
+  # When the type cannot be read, the keys are not checked against a range, with one warning for all the polls.
+  def test_keys_are_not_checked_against_a_range_when_the_type_of_setting_query_pk_cannot_be_read
+    first, second = run_polls(setting, users(2147483648), users(2147483648, 2147483649), hash_tables: HashTablesWithKeyType.new(nil, nil))
+    assert_equal([2147483648], first.map {|_, record| record['id'] })
+    assert_equal([2147483649], second.map {|_, record| record['id'] })
+    assert_equal(1, logs('warn').grep(/not checked against the range of setting_query_pk of hash_tables/).size)
+  end
+
+  # Each setting has a poller, and a type that cannot be read is not read again for each of them.
+  def test_the_type_of_setting_query_pk_is_read_once_when_it_cannot_be_read
+    instance, manager = instance_with_manager {|sql| [] }
+    instance.instance_variable_set(:@manager_db, manager)
+    2.times { assert_nil(instance.setting_query_pk_range) }
+    assert_equal(1, manager.queries.size)
+    assert_equal(1, instance.log.out.logs.grep(/not checked against the range/).size)
   end
 end

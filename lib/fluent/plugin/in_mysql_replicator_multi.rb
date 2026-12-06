@@ -37,6 +37,7 @@ module Fluent::Plugin
         @mutex = Mutex.new
         @manager_db = get_manager_connection
         @manager_db.query("SET SESSION wait_timeout=1800;")
+        setting_query_pk_range
         @running = true
         @threads << thread_create(:in_mysql_replicator_flusher) {
           @hash_table_bulk_insert = []
@@ -83,6 +84,7 @@ module Fluent::Plugin
         }
         primary_key = config['primary_key']
         json_columns = (config['json_columns'] || '').split(',').map(&:strip).reject(&:empty?)
+        key_range = @mutex.synchronize { setting_query_pk_range }
         previous_id = current_id = nil
         while @running
           rows_count = 0
@@ -100,11 +102,12 @@ module Fluent::Plugin
             end
             db = get_origin_connection(config)
             db.query(config['query']).each do |row|
-              # A key that does not read back the same from the INT column of hash_tables, such as "0012" or "abc",
-              # would be sent with an id that its delete cannot match, so the row is not sent. The rows are logged once
-              # for each poll, with one of the keys. A NULL key is not checked here.
+              # A key that does not read back the same from setting_query_pk of hash_tables, such as "0012", "abc" or
+              # an integer out of the range of its type, would be sent with an id that its delete cannot match, so the
+              # row is not sent. The rows are logged once for each poll, with one of the keys. A NULL key is not
+              # checked here.
               id = row[primary_key]
-              unless id.nil? || integer_key?(id)
+              unless id.nil? || integer_key?(id, key_range)
                 non_integer_count += 1
                 non_integer_key ||= id
                 next
@@ -142,11 +145,12 @@ module Fluent::Plugin
           ensure
             db.close if db
             nest_db.close if nest_db && !config['prepared_query'].nil?
-          end
-          if non_integer_count > 0
-            @mutex.synchronize {
-              log.error "mysql_replicator_multi: skipped #{non_integer_count} rows whose primary key is not an integer (setting_query_pk of hash_tables is INT), such as #{non_integer_key.inspect}. :setting_name=>#{config['name']} :primary_key=>#{primary_key}"
-            }
+            # Logged here, so that the count is not lost when an error leaves the poll.
+            if non_integer_count > 0
+              @mutex.synchronize {
+                log.error "mysql_replicator_multi: skipped #{non_integer_count} rows whose primary key does not read back the same from setting_query_pk of hash_tables (not an integer, or out of the range of its type), such as #{non_integer_key.inspect}. :setting_name=>#{config['name']} :primary_key=>#{primary_key}"
+              }
+            end
           end
           elapsed_time = sprintf("%0.02f", Time.now - start_time)
           @mutex.synchronize {
@@ -163,11 +167,34 @@ module Fluent::Plugin
       end
     end
 
-    # True for a key that reads back the same from setting_query_pk of hash_tables, an INT column: an integer, or the
-    # text of one. "0012", "abc", "1.5", a DECIMAL and a date are not.
-    def integer_key?(id)
+    # True for a key that reads back the same from setting_query_pk of hash_tables: an integer, or the text of one, in
+    # the range of the column (not checked when the range is nil). "0012", "abc", "1.5", a DECIMAL and a date are not.
+    def integer_key?(id, range)
       text = id.to_s
-      text == text.to_i.to_s
+      number = text.to_i
+      text == number.to_s && (range.nil? || range.cover?(number))
+    end
+
+    INTEGER_TYPE_BITS = {'tinyint' => 8, 'smallint' => 16, 'mediumint' => 24, 'int' => 32, 'bigint' => 64}
+
+    # The range of setting_query_pk of hash_tables (INT in setup_mysql_replicator_multi.sql), read from its type once,
+    # when the plugin connects. nil, with a warning, when the type cannot be read: the keys are then not checked
+    # against a range.
+    def setting_query_pk_range
+      return @setting_query_pk_range if defined?(@setting_query_pk_range)
+      @setting_query_pk_range = begin
+        column = @manager_db.query("SELECT DATA_TYPE AS data_type, COLUMN_TYPE AS column_type FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'hash_tables' AND COLUMN_NAME = 'setting_query_pk'").first
+        bits = column && INTEGER_TYPE_BITS[column['data_type'].to_s.downcase]
+        raise "not an integer type: #{column && column['column_type'].inspect}" unless bits
+        if column['column_type'].to_s.downcase.include?('unsigned')
+          0..(2**bits - 1)
+        else
+          -2**(bits - 1)..(2**(bits - 1) - 1)
+        end
+      rescue StandardError => e
+        log.warn "mysql_replicator_multi: the primary keys are not checked against the range of setting_query_pk of hash_tables, as its integer type is not known. :error=>#{e.message}"
+        nil
+      end
     end
 
     def detect_insert_update(config, row)
