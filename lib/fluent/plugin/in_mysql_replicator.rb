@@ -86,8 +86,6 @@ module Fluent::Plugin
       start_time = Time.now
       previous_ids = @ids
       current_ids = Array.new
-      # Kept for a poll that prepared_query fails.
-      baseline = @table_hash.dup unless @prepared_query.nil?
       # The nested queries run on this connection, so that they see the session that prepared_query sets up. It is a
       # new session for each poll, as a session cannot create the same temporary table twice.
       open_nested = @prepared_query.nil? ? method(:get_connection) : method(:open_prepared_connection)
@@ -135,10 +133,11 @@ module Fluent::Plugin
       elapsed_time = sprintf("%0.02f", Time.now - start_time)
       log.info "mysql_replicator: finished execution :tag=>#{tag} :rows_count=>#{rows_count} :elapsed_time=>#{elapsed_time} sec"
     rescue PreparedQueryError => e
-      # The poll is skipped: no deletes, and the ids and hashes of the previous poll stay, so that the next poll, on a new
-      # connection after the interval, compares with them. A row that this poll sent before prepared_query failed again
-      # (on a connection opened again in the middle of the poll) is sent again by the next poll.
-      @table_hash = baseline
+      # The rest of the poll is skipped, without deletes, and the next poll runs on a new connection after the interval.
+      # The rows that this poll sent before prepared_query failed (again, on a connection opened again in the middle of
+      # the poll) keep the hashes that were sent, and their ids join the ids of the previous poll, so that the next poll
+      # sends a row that changes back, and a delete for a row that is gone.
+      @ids = previous_ids | current_ids.select {|id| @table_hash.include?(id) }
       log.error "mysql_replicator: prepared_query failed; skipped this poll. :tag=>#{@tag} :errno=>#{e.errno} :sql_state=>#{e.sql_state}"
     ensure
       @con.close if @con

@@ -420,8 +420,9 @@ class MysqlReplicatorInputTest < Test::Unit::TestCase
   end
 
   # prepared_query that fails again on a connection opened again in the middle of a poll skips the rest of the poll. The
-  # rows sent before it are sent again by the next poll, which compares with the poll before the failed one.
-  def test_prepared_query_failing_in_the_middle_of_a_poll_keeps_the_previous_poll
+  # rows sent before it keep what was sent, so the next poll sends a row that changed back and the delete of a row that
+  # the skipped poll inserted.
+  def test_prepared_query_failing_in_the_middle_of_a_poll_keeps_the_rows_it_sent
     conf = %[
       tag            input.mysql.${event}.${primary_key}
       prepared_query CREATE TEMPORARY TABLE tmp_item AS SELECT * FROM item
@@ -434,22 +435,23 @@ class MysqlReplicatorInputTest < Test::Unit::TestCase
       when /\ACREATE/ then raise prepared_error if lose && clients.size > 4
       when /FROM parent/ then table.map {|id, name| {'id' => id, 'name' => name, 'items' => 'SELECT name FROM tmp_item WHERE parent_id = ${id}'} }
       when /\ASELECT name/
-        clients.find {|c| c.queries.last == sql }.close if lose
+        clients.find {|c| c.queries.last == sql }.close if lose && sql.end_with?('= 3')
         [{'name' => 'n'}]
       end
     end
-    table = [[1, 'a'], [2, 'b']]
+    table = [[1, 'a']]
     poll_once(instance)
     events.clear
-    table = [[1, 'a2'], [2, 'b2']]
+    table = [[1, 'a2'], [3, 'c'], [2, 'b']]
     lose = true
     poll_once(instance)
-    assert_equal([1], events.map {|_, record| record['id'] })
+    assert_equal([['input.mysql.update.id', 1], ['input.mysql.insert.id', 3]], events.map {|tag, record| [tag, record['id']] })
     assert_equal(1, instance.log.out.logs.grep(/prepared_query failed/).size)
     events.clear
+    table = [[1, 'a']]
     lose = false
     poll_once(instance)
-    assert_equal([['input.mysql.update.id', 1], ['input.mysql.update.id', 2]], events.map {|tag, record| [tag, record['id']] })
+    assert_equal([['input.mysql.update.id', 1], ['input.mysql.delete.id', 3]], events.map {|tag, record| [tag, record['id']] })
     assert_true(clients.all?(&:closed?))
   end
 
