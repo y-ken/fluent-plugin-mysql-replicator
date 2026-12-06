@@ -163,4 +163,58 @@ class MysqlReplicatorInputTest < Test::Unit::TestCase
   def test_extract_id_returns_composite_values
     assert_equal [10, 7], composite_driver.instance.extract_id({'tenant_id' => 10, 'id' => 7, 'text' => 'x'})
   end
+
+  # --- value_format ---
+
+  # Runs poll for one poll per table, with the rows of the query given for each poll, and the rows of a nested query
+  # given by nested. Returns the events of each poll as [tag, record].
+  def run_polls(conf, *tables, nested: ->(sql) { [] })
+    instance = create_driver(conf).instance
+    con = Object.new
+    def con.close; end
+    polls = [[]]
+    instance.define_singleton_method(:get_connection) { con }
+    instance.define_singleton_method(:query) do |sql, _con = nil|
+      rows = sql == @query ? tables[polls.size - 1] : nested.call(sql)
+      [rows.map(&:dup), con]
+    end
+    instance.define_singleton_method(:emit_record) {|tag, record| polls.last << [tag, record] }
+    # The sleep after each poll moves on to the next table. StopIteration ends the loop of the poll.
+    instance.define_singleton_method(:sleep) do |_seconds|
+      raise StopIteration if polls.size >= tables.size
+      polls << []
+    end
+    instance.poll
+    polls
+  end
+
+  VALUE_FORMAT_CONFIG = %[
+    tag   replicator.users.${event}.${primary_key}
+    query SELECT id, ts, price, day, items FROM users
+  ]
+
+  def value_format_row(usec)
+    {'id' => 1, 'ts' => Time.new(2026, 1, 1, 0, 0, Rational(usec, 1_000_000), '+09:00'), 'price' => BigDecimal('1.50'),
+     'day' => Date.new(2026, 1, 1), 'items' => 'SELECT price FROM items WHERE user_id = ${id}'}
+  end
+
+  def test_value_format_defaults_to_to_s
+    polls = run_polls(VALUE_FORMAT_CONFIG, [value_format_row(100_000)], [value_format_row(200_000)],
+                      nested: ->(sql) { [{'price' => BigDecimal('12')}] })
+    assert_equal [['replicator.users.insert.id', {'id' => 1, 'ts' => '2026-01-01 00:00:00 +0900', 'price' => '0.15e1', 'day' => '2026-01-01',
+                                   'items' => [{'price' => '0.12e2'}]}]], polls[0]
+    # Ruby's to_s drops the microseconds, so a change only in them is not an update, as before.
+    assert_equal [], polls[1]
+  end
+
+  # value_format iso8601 sends DATETIME and DECIMAL values with their microseconds and without the exponent, in the
+  # rows and in the rows of nested queries, and a change only in the microseconds is an update.
+  def test_value_format_iso8601
+    polls = run_polls(VALUE_FORMAT_CONFIG + "value_format iso8601\n", [value_format_row(100_000)], [value_format_row(200_000)],
+                      nested: ->(sql) { [{'price' => BigDecimal('12')}] })
+    assert_equal [['replicator.users.insert.id', {'id' => 1, 'ts' => '2026-01-01T00:00:00.100000+09:00', 'price' => '1.5', 'day' => '2026-01-01',
+                                   'items' => [{'price' => '12'}]}]], polls[0]
+    assert_equal [['replicator.users.update.id', {'id' => 1, 'ts' => '2026-01-01T00:00:00.200000+09:00', 'price' => '1.5', 'day' => '2026-01-01',
+                                   'items' => [{'price' => '12'}]}]], polls[1]
+  end
 end
