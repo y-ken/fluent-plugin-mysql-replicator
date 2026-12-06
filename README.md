@@ -304,7 +304,13 @@ With `retry_bulk_item_errors true`:
   the indices of that output until `retry_timeout` (72 hours by default) or
   `retry_max_times`, and then Fluentd drops every chunk of its queue. Configure
   `<secondary>` to keep them (see below), and watch the log for "writing the
-  chunk again".
+  chunk again". With `retry_forever true`, Fluentd keeps writing the chunk again
+  while its documents fail with 429 or 5xx, and does not write it to
+  `<secondary>`.
+* Use a file buffer, as in the example below. With a memory buffer (the
+  default), stopping or restarting Fluentd while a chunk waits for its retry
+  drops that chunk and the chunks after it, and Fluentd does not log that they
+  are lost. `<secondary>` does not keep them.
 * A chunk with a document that has no `_id` (its primary key is missing or NULL)
   is not written again, as Elasticsearch could add another copy of that document
   on each try (when that document was written). A warning says so.
@@ -318,7 +324,12 @@ Fluentd moves a chunk to the backup directory only on an unrecoverable error,
 such as a tag that does not match `tag_format`. With `retry_bulk_item_errors
 true`, a chunk that keeps failing with 429 or 5xx is retried, and when the
 retries run out, Fluentd logs "Hit limit for retries. dropping all chunks in the
-buffer queue." and drops it with every other chunk of the queue. With
+buffer queue." and drops it with every other chunk of the queue. With a file
+buffer, Fluentd 1.19 and later first copy the files of these chunks to
+`buffer/<@id>` under the `root_dir` of `<system>`, or under `/tmp/fluent`
+without it (Fluentd 1.20 can limit this with `evacuate_limit_size`). Putting
+them back after later chunks are written can undo the changes and deletes of
+the later chunks. With
 `<secondary>`, Fluentd writes such a chunk there instead, before the retries run
 out (after `retry_secondary_threshold`, 80% of the time the retries can take:
 `retry_timeout`, or the total wait of `retry_max_times` retries if it is
