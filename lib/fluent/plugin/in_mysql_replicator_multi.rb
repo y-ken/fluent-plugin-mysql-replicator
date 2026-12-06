@@ -86,6 +86,8 @@ module Fluent::Plugin
         previous_id = current_id = nil
         while @running
           rows_count = 0
+          non_integer_count = 0
+          non_integer_key = nil
           start_time = Time.now
           db = nil
           nest_db = nil
@@ -98,6 +100,15 @@ module Fluent::Plugin
             end
             db = get_origin_connection(config)
             db.query(config['query']).each do |row|
+              # A key that does not read back the same from the INT column of hash_tables, such as "0012" or "abc",
+              # would be sent with an id that its delete cannot match, so the row is not sent. The rows are logged once
+              # for each poll, with one of the keys. A NULL key is not checked here.
+              id = row[primary_key]
+              unless id.nil? || integer_key?(id)
+                non_integer_count += 1
+                non_integer_key ||= id
+                next
+              end
               row.each {|k, v| row[k] = v.to_s if v.is_a?(Time) || v.is_a?(Date) || v.is_a?(BigDecimal)}
               parse_json_columns!(row, json_columns)
               row.select {|k, v| v.to_s.strip.match(/^SELECT[^\$]+\$\{[^\}]+\}/i) }.each do |k, v|
@@ -132,6 +143,11 @@ module Fluent::Plugin
             db.close if db
             nest_db.close if nest_db && !config['prepared_query'].nil?
           end
+          if non_integer_count > 0
+            @mutex.synchronize {
+              log.error "mysql_replicator_multi: skipped #{non_integer_count} rows whose primary key is not an integer (setting_query_pk of hash_tables is INT), such as #{non_integer_key.inspect}. :setting_name=>#{config['name']} :primary_key=>#{primary_key}"
+            }
+          end
           elapsed_time = sprintf("%0.02f", Time.now - start_time)
           @mutex.synchronize {
             log.info "mysql_replicator_multi: execution finished. :setting_name=>#{config['name']} :rows_count=>#{rows_count} :elapsed_time=>#{elapsed_time} sec"
@@ -145,6 +161,13 @@ module Fluent::Plugin
           log.error e.backtrace.join("\n")
         }
       end
+    end
+
+    # True for a key that reads back the same from setting_query_pk of hash_tables, an INT column: an integer, or the
+    # text of one. "0012", "abc", "1.5", a DECIMAL and a date are not.
+    def integer_key?(id)
+      text = id.to_s
+      text == text.to_i.to_s
     end
 
     def detect_insert_update(config, row)
