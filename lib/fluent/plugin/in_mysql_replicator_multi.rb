@@ -128,6 +128,15 @@ module Fluent::Plugin
               log.error e.backtrace.join("\n")
             }
             sleep config['retry_interval']
+          rescue Fluent::Plugin::Buffer::BufferError => e
+            # The buffer of the output is full (or cannot take the row). The rest of the poll is skipped, and the next
+            # poll runs after the interval. The row that failed keeps its old hash, so it is sent again. The next poll
+            # starts without a previous row: the rows after the failure were not read, so they cannot be told from
+            # deleted ones.
+            previous_id = nil
+            @mutex.synchronize {
+              log.error "mysql_replicator_multi: skipped the rest of this poll, as the event could not be emitted. :setting_name=>#{config['name']} error_class=#{e.class} error=#{e.message}"
+            }
           ensure
             db.close if db
             nest_db.close if nest_db && !config['prepared_query'].nil?
