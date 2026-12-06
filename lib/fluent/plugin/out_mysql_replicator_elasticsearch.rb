@@ -31,6 +31,11 @@ class Fluent::Plugin::MysqlReplicatorElasticsearchOutput < Fluent::Plugin::Outpu
   config_param :template_overwrite, :bool, :default => false
   config_param :use_legacy_template, :bool, :default => false
 
+  # Whether a chunk is written again when documents of its bulk request failed with 429 or 5xx. Off by default: the
+  # failed documents are logged and the later chunks go on, as in 1.4.x. On, Fluentd retries the chunk, and the later
+  # chunks wait for it, for every index of the output.
+  config_param :retry_bulk_item_errors, :bool, :default => false
+
   config_section :buffer do
     config_set_default :@type, DEFAULT_BUFFER_TYPE
   end
@@ -156,10 +161,11 @@ class Fluent::Plugin::MysqlReplicatorElasticsearchOutput < Fluent::Plugin::Outpu
     response = new_http.request(request)
     response.value
     failed = log_bulk_errors(response.body)
-    raise_retriable_bulk_errors(failed, without_id)
+    raise_retriable_bulk_errors(failed, without_id) if @retry_bulk_item_errors
   end
 
-  # Raised when documents of a bulk request failed with 429 or 5xx, so that Fluentd writes the chunk again.
+  # Raised when documents of a bulk request failed with 429 or 5xx and retry_bulk_item_errors is on, so that Fluentd
+  # writes the chunk again.
   class RetriableBulkError < StandardError; end
 
   private
@@ -216,14 +222,14 @@ class Fluent::Plugin::MysqlReplicatorElasticsearchOutput < Fluent::Plugin::Outpu
     []
   end
 
-  # A document that failed with 429 (too many requests, such as a full write queue) or 5xx can succeed later, so the
-  # whole chunk is written again, with Fluentd's retry and backoff. Writing the other documents again is safe: each
-  # action has the same _id (index replaces the document, delete removes it again) and they are sent in the same
-  # order, so the result is the same, and a later chunk is not written before this one, as Fluentd puts the chunk
-  # back at the head of the queue and waits (with one flush thread, which is the default). A document that failed
-  # with another 4xx, such as a mapping error, fails the same way again, so it alone does not make the chunk retried.
-  # A document without an _id (its primary key is missing or NULL) gets a new one from Elasticsearch each time it is
-  # written, so a chunk with one is not written again: that would add a copy of it for each try.
+  # With retry_bulk_item_errors: a document that failed with 429 (too many requests, such as a full write queue) or
+  # 5xx can succeed later, so the whole chunk is written again, with Fluentd's retry and backoff. Writing the other
+  # documents again is safe: each action has the same _id (index replaces the document, delete removes it again) and
+  # they are sent in the same order, so the result is the same, and a later chunk is not written before this one, as
+  # Fluentd puts the chunk back at the head of the queue and waits (with one flush thread, which is the default). A
+  # document that failed with another 4xx, such as a mapping error, fails the same way again, so it alone does not make
+  # the chunk retried. A document without an _id (its primary key is missing or NULL) gets a new one from Elasticsearch
+  # each time it is written, so a chunk with one is not written again: that would add a copy of it for each try.
   def raise_retriable_bulk_errors(failed, without_id = 0)
     retriable = failed.map {|item| item['status'].to_i }.select {|status| status == 429 || status >= 500 }
     return if retriable.empty?

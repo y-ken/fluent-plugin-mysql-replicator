@@ -707,10 +707,14 @@ class MysqlReplicatorElasticsearchOutput < Test::Unit::TestCase
     {:status => 200, :headers => {"Content-Type" => "application/json"}, :body => JSON.generate({'errors' => statuses.any? {|s| s >= 300 }, 'items' => items})}
   end
 
-  # A document that failed with 429 or 5xx can succeed later, so the chunk is written again by Fluentd's retry.
+  RETRY_BULK_ITEM_ERRORS = "retry_bulk_item_errors true\n"
+
+  # With retry_bulk_item_errors, a document that failed with 429 or 5xx can succeed later, so the chunk is written again
+  # by Fluentd's retry.
   def test_retries_the_chunk_when_a_document_failed_with_429_or_5xx
     stub_elastic_version("http://localhost:9200/", "8.18.0")
     bulk = stub_request(:post, "http://localhost:9200/_bulk").to_return(bulk_response(201, 429, 400, 503))
+    driver.configure(RETRY_BULK_ITEM_ERRORS)
     error = assert_raise(Fluent::Plugin::MysqlReplicatorElasticsearchOutput::RetriableBulkError) do
       driver.run(default_tag: @tag) do
         4.times {|i| driver.feed(sample_record.merge('id' => i + 1)) }
@@ -725,6 +729,7 @@ class MysqlReplicatorElasticsearchOutput < Test::Unit::TestCase
   def test_does_not_retry_a_chunk_with_a_document_without_an_id
     stub_elastic_version("http://localhost:9200/", "8.18.0")
     bulk = stub_request(:post, "http://localhost:9200/_bulk").to_return(bulk_response(201, 429))
+    driver.configure(RETRY_BULK_ITEM_ERRORS)
     assert_nothing_raised do
       driver.run(default_tag: @tag) do
         driver.feed(sample_record)
@@ -739,11 +744,42 @@ class MysqlReplicatorElasticsearchOutput < Test::Unit::TestCase
   def test_does_not_retry_the_chunk_for_documents_that_failed_with_4xx
     stub_elastic_version("http://localhost:9200/", "8.18.0")
     stub_request(:post, "http://localhost:9200/_bulk").to_return(bulk_response(201, 400, 409))
+    driver.configure(RETRY_BULK_ITEM_ERRORS)
     assert_nothing_raised do
       driver.run(default_tag: @tag) do
-        3.times { driver.feed(sample_record) }
+        3.times {|i| driver.feed(sample_record.merge('id' => i + 1)) }
       end
     end
+  end
+
+  # A chunk for an index that fails with 429 once, queued before a chunk for an index that works, both with _id. Returns
+  # the index of each bulk request, in order.
+  def write_a_failing_and_a_working_chunk(conf)
+    stub_elastic_version("http://localhost:9200/", "8.18.0")
+    indices = []
+    stub_request(:post, "http://localhost:9200/_bulk").to_return do |req|
+      index = JSON.parse(req.body.split("\n").first)['index']['_index']
+      indices << index
+      bulk_response(index == 'failing' && indices.count('failing') == 1 ? 429 : 201)
+    end
+    driver.configure(conf + "<buffer tag>\nretry_wait 0.1\nretry_randomize false\nflush_thread_interval 0.1\n</buffer>\n")
+    driver.run(force_flush_retry: true) do
+      driver.feed('failing.mytype.insert.id', Fluent::EventTime.now, sample_record.merge('id' => 1))
+      driver.feed('working.mytype.insert.id', Fluent::EventTime.now, sample_record.merge('id' => 2))
+      driver.flush
+    end
+    indices
+  end
+
+  # By default, as in 1.4.x, the failed document is only logged, and the next chunk is written.
+  def test_by_default_a_document_that_failed_with_429_is_logged_and_the_next_chunk_is_written
+    assert_equal(['failing', 'working'], write_a_failing_and_a_working_chunk(''))
+    assert_equal(1, log_lines('error').grep(/1 of 1 documents failed in a bulk request: index=myindex status=429/).size)
+  end
+
+  # With retry_bulk_item_errors, the failing chunk is written again before the next one.
+  def test_with_retry_bulk_item_errors_the_failing_chunk_is_written_again_first
+    assert_equal(['failing', 'failing', 'working'], write_a_failing_and_a_working_chunk(RETRY_BULK_ITEM_ERRORS))
   end
 
   def test_template_name_without_file_raises

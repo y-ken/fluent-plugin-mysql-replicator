@@ -284,12 +284,20 @@ Elasticsearch answers a bulk request with 200 even when some of its documents
 fail, and reports them per document. The Elasticsearch output logs them (the
 index, the status and the type of the error, without the values).
 
-When a document fails with 429 (for example, a full write queue, or an index
-blocked by the disk flood-stage watermark) or a 5xx, the output writes the whole
-chunk again, with the retry and backoff of `<buffer>`. Each action has the `_id`
-of its primary key and the actions keep their order, so writing the chunk again
-leaves the same documents. A document that fails with another 4xx, such as a
-mapping error, is only logged.
+`retry_bulk_item_errors` (bool, default `false`) decides what happens when a
+document fails with 429 (for example, a full write queue, or an index blocked by
+the disk flood-stage watermark) or a 5xx:
+
+* `false` (the default, as in 1.4.x): the failed documents are only logged, and
+  the output goes on with the next chunks. The documents are not written.
+* `true`: the output writes the whole chunk again, with the retry and backoff of
+  `<buffer>`. Each action has the `_id` of its primary key and the actions keep
+  their order, so writing the chunk again leaves the same documents.
+
+A document that fails with another 4xx, such as a mapping error, is only logged
+with either setting.
+
+With `retry_bulk_item_errors true`:
 
 * While a chunk is written again, the chunks after it wait, including those for
   other indices. If an index keeps failing with 429 or 5xx, writing stops for all
@@ -306,19 +314,22 @@ mapping error, is only logged.
 ### Keeping the chunks that cannot be written
 
 Fluentd moves a chunk to the backup directory only on an unrecoverable error,
-such as a tag that does not match `tag_format`. A chunk that keeps failing with
-429 or 5xx is retried, and when the retries run out, Fluentd logs "Hit limit for
-retries. dropping all chunks in the buffer queue." and drops it with every other
-chunk of the queue. With `<secondary>`, Fluentd writes such a chunk there instead,
-before the retries run out (after `retry_secondary_threshold`, 80% of
-`retry_timeout` or of `retry_max_times`), and goes on with the next chunk:
+such as a tag that does not match `tag_format`. With `retry_bulk_item_errors
+true`, a chunk that keeps failing with 429 or 5xx is retried, and when the
+retries run out, Fluentd logs "Hit limit for retries. dropping all chunks in the
+buffer queue." and drops it with every other chunk of the queue. With
+`<secondary>`, Fluentd writes such a chunk there instead, before the retries run
+out (after `retry_secondary_threshold`, 80% of the time the retries can take:
+`retry_timeout`, or the total wait of `retry_max_times` retries if it is
+shorter), and goes on with the next chunk:
 
 ```
-<match users.*.*>
+<match replicator.**>
   @type mysql_replicator_elasticsearch
   @id es_out
   host localhost
   port 9200
+  retry_bulk_item_errors true
   <buffer>
     @type file
     path /var/log/fluent/buffer/es_out
@@ -336,19 +347,7 @@ before the retries run out (after `retry_secondary_threshold`, 80% of
 With `retry_max_times 2`, for example, the chunk is written to the primary twice,
 and then to a file such as `/var/log/fluent/failed/es_out/failed.65f6d6eaa7a8b280badcf01904593cea.0`,
 with the log line "retry succeeded by secondary." The file holds the whole chunk,
-including the documents of other indices that were written: putting it back in
-writes them again, which leaves the same documents, as they have their `_id`.
-
-Each record in the file is `[tag, time, record]` in MessagePack, as in a backup
-file, so it is put back in the same way, by sending it to a `forward` source once
-Elasticsearch accepts the documents again:
-
-```
-ruby -rsocket -e 'TCPSocket.open("localhost", 24224) {|s| IO.copy_stream(ARGV[0], s) }' /var/log/fluent/failed/es_out/failed.65f6d6eaa7a8b280badcf01904593cea.0
-```
-
-Move the file away once its records are written (see "A tag that does not match
-`tag_format`" above for the `forward` source).
+including the documents of other indices that were written.
 
 The chunks are not sent to `@ERROR` instead: without a `<label @ERROR>`, Fluentd
 writes each error event, with the values of the record, to its log.
