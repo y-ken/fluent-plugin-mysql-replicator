@@ -62,7 +62,18 @@ module Fluent::Plugin
 
     def shutdown
       @threads.each(&:join)
+      # The flusher makes its last write as soon as it is told to stop, and a poller finishes its poll first. The hashes
+      # of the rows that it sent after that are written here, so that they are not sent as inserts again after a
+      # restart.
+      flush_hash_table_at_shutdown
       super
+    end
+
+    def flush_hash_table_at_shutdown
+      return if @manager_db.nil? || @hash_table_bulk_insert.nil?
+      @mutex.synchronize { flush_hash_table }
+    rescue StandardError => e
+      log.error "mysql_replicator_multi: failed to write the hash table buffer at shutdown. error: #{e.message}"
     end
 
     def get_settings
