@@ -752,6 +752,23 @@ class MysqlReplicatorElasticsearchOutput < Test::Unit::TestCase
     end
   end
 
+  # A status that is not a number, or not 429 or 5xx, is only logged: the chunk was written, and is neither retried nor
+  # moved to the backup.
+  data(not_a_number: true, out_of_range: 600)
+  def test_does_not_retry_the_chunk_for_a_malformed_status(status)
+    stub_elastic_version("http://localhost:9200/", "8.18.0")
+    item = {'index' => {'_index' => 'myindex', '_id' => '1', 'status' => status, 'error' => {'type' => 'x'}}}
+    bulk = stub_request(:post, "http://localhost:9200/_bulk").to_return(:status => 200, :headers => {"Content-Type" => "application/json"}, :body => JSON.generate({'errors' => true, 'items' => [item]}))
+    driver.configure(RETRY_BULK_ITEM_ERRORS)
+    assert_nothing_raised do
+      driver.run(default_tag: @tag) do
+        driver.feed(sample_record.merge('id' => 1))
+      end
+    end
+    assert_requested(bulk, :times => 1)
+    assert_empty(driver.logs.grep(/unrecoverable|NoMethodError/))
+  end
+
   # A chunk for an index that fails with 429 once, queued before a chunk for an index that works, both with _id. Returns
   # the index of each bulk request, in order.
   def write_a_failing_and_a_working_chunk(conf)

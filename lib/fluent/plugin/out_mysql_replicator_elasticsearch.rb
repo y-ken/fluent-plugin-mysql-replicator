@@ -231,9 +231,12 @@ class Fluent::Plugin::MysqlReplicatorElasticsearchOutput < Fluent::Plugin::Outpu
   # the chunk retried. A document without an _id (its primary key is missing or NULL) gets a new one from Elasticsearch
   # each time it is written, so a chunk with one is not written again: that would add a copy of it for each try.
   def raise_retriable_bulk_errors(failed, without_id = 0)
-    retriable = failed.map {|item| item['status'].to_i }.select {|status| status == 429 || status >= 500 }
+    # A status that is not an Integer, or out of the range of 5xx, is only logged (by log_bulk_errors).
+    retriable = failed.map {|item| item['status'] }.grep(Integer).select {|status| status == 429 || status.between?(500, 599) }
     return if retriable.empty?
-    statuses = retriable.tally.sort.map {|status, n| "#{status} x#{n}" }.join(', ')
+    # Not Array#tally, which Ruby 2.6 and earlier do not have.
+    counts = retriable.each_with_object(Hash.new(0)) {|status, h| h[status] += 1 }
+    statuses = counts.sort.map {|status, n| "#{status} x#{n}" }.join(', ')
     if without_id > 0
       log.warn "mysql_replicator_elasticsearch: #{retriable.size} documents failed with a status that can succeed later (#{statuses}), but the chunk is not written again, as #{without_id} documents in it have no _id and would be written again as new documents"
       return
