@@ -221,4 +221,44 @@ class MysqlReplicatorInputTest < Test::Unit::TestCase
     assert_equal([['input.mysql.insert.id', {'id' => 7, 'items' => [{'name' => 'a'}, {'name' => 'b'}]}]], events)
     assert_equal(['SELECT name FROM item WHERE parent_id = 7'], clients.flat_map(&:queries).grep(/\ASELECT name/))
   end
+
+  # A connection lost while the rows are read fails the poll in the middle. The rest of the poll is skipped without
+  # deletes, and the next poll goes on from the rows that it sent.
+  def test_poll_that_fails_in_the_middle_is_skipped_and_the_next_one_goes_on
+    failing = Enumerator.new do |y|
+      y << {'id' => 1, 'name' => 'a2'}
+      y << {'id' => 3, 'name' => 'c'}
+      raise Mysql2::Error, 'Lost connection to server during query'
+    end
+    tables = [
+      [{'id' => 1, 'name' => 'a'}, {'id' => 2, 'name' => 'b'}],
+      failing,
+      [{'id' => 1, 'name' => 'a2'}],
+    ]
+    polls = poll_tables(SIMPLE_CONFIG, *tables).map {|events| events.map {|tag, record| [tag[/insert|update|delete/], record['id']] } }
+    assert_equal([[['insert', 1], ['insert', 2]], [['update', 1], ['insert', 3]], [['delete', 2], ['delete', 3]]], polls)
+    assert_equal(1, @polled_instance.log.out.logs.grep(/\[error\]: mysql_replicator: skipped the rest of this poll, as it failed\..*error_class=Mysql2::Error/).size)
+  end
+
+  # When the buffer of the output is full, the emit fails and the poll stops there. The row that could not be emitted
+  # is sent by the next poll, and the rows after it are not taken as deleted.
+  def test_poll_goes_on_after_the_buffer_of_the_output_is_full
+    table = nil
+    instance, events, _ = polling_instance(SIMPLE_CONFIG) {|_sql| table }
+    full = false
+    emit = instance.method(:emit_record)
+    instance.define_singleton_method(:emit_record) do |tag, record|
+      raise Fluent::Plugin::Buffer::BufferOverflowError, 'buffer space has too many data' if full && record['id'] == 3
+      emit.call(tag, record)
+    end
+    rows = [{'id' => 1, 'name' => 'a2'}, {'id' => 3, 'name' => 'c'}, {'id' => 2, 'name' => 'b'}]
+    polls = [[[{'id' => 1, 'name' => 'a'}, {'id' => 2, 'name' => 'b'}], false], [rows, true], [rows, false]].map do |state, overflow|
+      table, full = state, overflow
+      events.clear
+      poll_once(instance)
+      events.map {|tag, record| [tag[/insert|update|delete/], record['id']] }
+    end
+    assert_equal([[['insert', 1], ['insert', 2]], [['update', 1]], [['insert', 3]]], polls)
+    assert_equal(1, instance.log.out.logs.grep(/\[error\]: mysql_replicator: skipped the rest of this poll.*BufferOverflowError/).size)
+  end
 end

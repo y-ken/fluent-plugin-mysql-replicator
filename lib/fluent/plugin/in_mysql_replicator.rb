@@ -125,6 +125,18 @@ module Fluent::Plugin
       end
       elapsed_time = sprintf("%0.02f", Time.now - start_time)
       log.info "mysql_replicator: finished execution :tag=>#{tag} :rows_count=>#{rows_count} :elapsed_time=>#{elapsed_time} sec"
+    rescue StandardError => e
+      # Such as a full buffer of the output, or a connection lost while the rows are read. The rest of the poll is
+      # skipped, without deletes, as the rows that it did not read cannot be told from deleted ones, and the next poll
+      # runs after the interval. The rows that this poll sent keep their hashes, and their ids join the ids of the
+      # previous poll, so that the next poll sends a row that changes again, and a delete for a row that is gone.
+      @ids = previous_ids | Array(current_ids).select {|id| @table_hash.include?(id) }
+      begin
+        @con.close if @con
+      rescue StandardError
+      end
+      log.error "mysql_replicator: skipped the rest of this poll, as it failed. The next poll runs after the interval. :tag=>#{@tag} error_class=#{e.class} error=#{e.message}"
+      log.error_backtrace e.backtrace
     end
 
     # Replaces each ${column} in a nested query with the value of that column in the row.
