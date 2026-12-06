@@ -725,7 +725,7 @@ class MysqlReplicatorElasticsearchOutput < Test::Unit::TestCase
     assert_requested(bulk, :times => 1)
   end
 
-  # A document without an _id gets a new one each time it is written, so writing its chunk again would add a copy.
+  # A document without an _id gets a new one each time it is written, so writing its chunk again could add a copy.
   def test_does_not_retry_a_chunk_with_a_document_without_an_id
     stub_elastic_version("http://localhost:9200/", "8.18.0")
     bulk = stub_request(:post, "http://localhost:9200/_bulk").to_return(bulk_response(201, 429))

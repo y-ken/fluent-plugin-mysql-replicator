@@ -306,8 +306,8 @@ With `retry_bulk_item_errors true`:
   `<secondary>` to keep them (see below), and watch the log for "writing the
   chunk again".
 * A chunk with a document that has no `_id` (its primary key is missing or NULL)
-  is not written again, as Elasticsearch would add another copy of that document
-  on each try. A warning says so.
+  is not written again, as Elasticsearch could add another copy of that document
+  on each try (when that document was written). A warning says so.
 * Chunks keep their order only with one flush thread (`flush_thread_count 1`, the
   default). With more, a chunk written again can put back an older version of a
   document that a later chunk has already written.

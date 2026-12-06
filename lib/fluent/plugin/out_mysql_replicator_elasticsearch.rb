@@ -229,7 +229,8 @@ class Fluent::Plugin::MysqlReplicatorElasticsearchOutput < Fluent::Plugin::Outpu
   # Fluentd puts the chunk back at the head of the queue and waits (with one flush thread, which is the default). A
   # document that failed with another 4xx, such as a mapping error, fails the same way again, so it alone does not make
   # the chunk retried. A document without an _id (its primary key is missing or NULL) gets a new one from Elasticsearch
-  # each time it is written, so a chunk with one is not written again: that would add a copy of it for each try.
+  # each time it is written, so a chunk with one is not written again: if that document was written, each try would
+  # add a copy of it. Whether it was written is not checked, so this applies even when it failed.
   def raise_retriable_bulk_errors(failed, without_id = 0)
     # A status that is not an Integer, or out of the range of 5xx, is only logged (by log_bulk_errors).
     retriable = failed.map {|item| item['status'] }.grep(Integer).select {|status| status == 429 || status.between?(500, 599) }
@@ -238,7 +239,7 @@ class Fluent::Plugin::MysqlReplicatorElasticsearchOutput < Fluent::Plugin::Outpu
     counts = retriable.each_with_object(Hash.new(0)) {|status, h| h[status] += 1 }
     statuses = counts.sort.map {|status, n| "#{status} x#{n}" }.join(', ')
     if without_id > 0
-      log.warn "mysql_replicator_elasticsearch: #{retriable.size} documents failed with a status that can succeed later (#{statuses}), but the chunk is not written again, as #{without_id} documents in it have no _id and would be written again as new documents"
+      log.warn "mysql_replicator_elasticsearch: #{retriable.size} documents failed with a status that can succeed later (#{statuses}), but the chunk is not written again, as #{without_id} documents in it have no _id and could be written again as new documents"
       return
     end
     raise RetriableBulkError, "mysql_replicator_elasticsearch: #{retriable.size} documents failed with a status that can succeed later (#{statuses}); writing the chunk again"
