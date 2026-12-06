@@ -175,20 +175,16 @@ class MysqlReplicatorMultiInputTest < Test::Unit::TestCase
     assert_empty(logs('warn'))
   end
 
-  # With enable_retry, a poll that fails after some rows must not delete the rows after them. When the rows came in
-  # ascending order, the deletes before the failure are still sent, so that a setting that fails at the same row on
-  # every poll still replicates them.
-  def test_poll_that_fails_in_the_middle_sends_the_deletes_before_the_failure
+  # With enable_retry, a poll that fails after some rows sends no deletes, even when its rows came in ascending order:
+  # the query needs no ORDER BY, so a row that it did not return yet (2 here) cannot be told from a deleted one. The
+  # next poll that reads every row sends the deletes.
+  def test_poll_that_fails_in_the_middle_sends_no_deletes
+    hash_tables = FakeHashTables.new
     failing = -> { Enumerator.new {|y| users(1, 3).each {|row| y << row }; raise Mysql2::Error, 'Lost connection to MySQL server during query' } }
-    _, second = run_polls(setting('enable_retry' => 1), users(1, 2, 3, 4, 5), failing)
-    assert_equal([2], deletes(second))
-  end
-
-  # Rows that are not in order give no bound for the rows not seen yet, so a failed poll deletes nothing.
-  def test_poll_with_rows_out_of_order_that_fails_deletes_nothing
-    failing = -> { Enumerator.new {|y| users(3, 1).each {|row| y << row }; raise Mysql2::Error, 'Lost connection to MySQL server during query' } }
-    _, second = run_polls(setting('enable_retry' => 1), users(1, 2, 3, 4, 5), failing)
-    assert_equal([], second)
+    _, second, third = run_polls(setting('enable_retry' => 1), users(1, 2, 3, 4, 5), failing, users(1, 3, 2, 5), hash_tables: hash_tables)
+    assert_equal([], deletes(second))
+    assert_equal([4], deletes(third))
+    assert_equal([1, 2, 3, 5], hash_tables.rows.keys.map(&:last).sort)
   end
 
   # One query on hash_tables for each poll finds the deletes, however sparse the ids are. The gaps between

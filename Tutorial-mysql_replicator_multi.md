@@ -85,9 +85,9 @@ since 1.5.0. Without it, the query reads the whole index of `hash_tables`, for a
 the settings, on each poll.
 
 A poll whose query returns no row deletes nothing. A poll that fails in the middle
-(with `enable_retry`) deletes nothing after the last row it got: when its rows
-came in ascending order of `primary_key`, the rows of `hash_tables` up to that row
-that the poll did not return are still deleted, and otherwise nothing is.
+(with `enable_retry`) deletes nothing either, as the rows that it did not get yet
+cannot be told from deleted ones. The next poll that gets every row sends the
+deletes.
 
 `enable_loose_delete` used to send the ids in each gap between two rows as
 deleted, without reading `hash_tables`. It has no effect since 1.5.0, as the

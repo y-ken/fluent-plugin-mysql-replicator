@@ -87,9 +87,6 @@ module Fluent::Plugin
           # Deletes are the ids of hash_tables that this poll did not return, found at its end. They do not depend on
           # the order of the rows. The ids of the poll are kept in memory until then, as ranges of consecutive ids.
           seen_ids = SeenIds.new
-          # Whether the rows came in ascending order of the primary key, which tells the deletes of a failed poll.
-          ascending = true
-          last_id = nil
           failed = false
           rows_count = 0
           skipped_count = 0
@@ -122,8 +119,6 @@ module Fluent::Plugin
               current_id = row[primary_key]
               @mutex.synchronize { detect_insert_update(config, row) }
               seen_ids << current_id
-              ascending = false if last_id && current_id < last_id
-              last_id = current_id
               rows_count += 1
             end
           rescue Mysql2::Error => e
@@ -145,12 +140,11 @@ module Fluent::Plugin
               }
             end
           end
-          # An empty result is not taken as "every row was deleted". After a failure (with enable_retry), the rows after
-          # the failure were not seen, so only the ids up to the last row seen are compared, and only when the rows came
-          # in ascending order; a setting that fails at the same row on every poll then still replicates the deletes
-          # before it. Rows in another order give no deletes in a failed poll.
-          if config['enable_delete'] == 1 && !seen_ids.empty? && (!failed || ascending)
-            emit_deletes_safely(config, seen_ids, failed ? last_id : nil)
+          # An empty result is not taken as "every row was deleted". A poll that failed (with enable_retry) sends no
+          # deletes: the query needs no ORDER BY, so a row that it did not return yet cannot be told from a deleted one.
+          # The next poll that reads every row sends them.
+          if config['enable_delete'] == 1 && !seen_ids.empty? && !failed
+            emit_deletes_safely(config, seen_ids)
           end
           sleep config['retry_interval'] if failed
           elapsed_time = sprintf("%0.02f", Time.now - start_time)
@@ -193,11 +187,11 @@ module Fluent::Plugin
       return row.nil? ? "" : row['setting_query_hash']
     end
 
-    # Sends the ids of hash_tables that are not in seen_ids (up to upto, if given) as deleted, and removes them from
+    # Sends the ids of hash_tables that are not in seen_ids as deleted, and removes them from
     # hash_tables. A failure of the manager database is logged, and the poller goes on: the ids stay in hash_tables,
     # so they are found and sent again on the next poll.
-    def emit_deletes_safely(config, seen_ids, upto = nil)
-      deleted_ids = collect_deleted_ids(config, seen_ids, upto)
+    def emit_deletes_safely(config, seen_ids)
+      deleted_ids = collect_deleted_ids(config, seen_ids)
       @mutex.synchronize { emit_deletes(config, deleted_ids) }
     rescue StandardError => e
       @mutex.synchronize {
@@ -209,10 +203,9 @@ module Fluent::Plugin
     # Returns the ids of the setting in hash_tables that are not in seen_ids, with one query. It is read on a
     # connection of its own, as a stream, so that the other pollers, which share @manager_db under @mutex, do not wait
     # for it, and the ids are not all held in memory at once.
-    def collect_deleted_ids(config, seen_ids, upto = nil)
+    def collect_deleted_ids(config, seen_ids)
       seen_ids.finish
       query = "SELECT SQL_NO_CACHE setting_query_pk FROM hash_tables WHERE setting_name = '#{config['name']}'"
-      query += " AND setting_query_pk <= #{upto.to_i}" if upto
       deleted_ids = []
       manager_db = get_manager_connection
       manager_db.query(query, :stream => true).each do |row|
