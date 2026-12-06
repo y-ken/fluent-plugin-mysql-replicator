@@ -250,14 +250,36 @@ at the top level (not under `template`).
 
 MySQL `DECIMAL` columns are sent to Elasticsearch **as strings** — not because of
 a type-inference issue, but because `BigDecimal` cannot cross Fluentd's msgpack
-buffer between the input and output plugins, so the value is stringified (which
-also preserves its exact precision). Under the default dynamic mapping such a
-field is therefore indexed as text.
+buffer between the input and output plugins, so the value is stringified. The
+string is in the exponent form of Ruby's `BigDecimal#to_s`: `1.50` is sent as
+`"0.15e1"`, without the trailing zero. Under the default dynamic mapping such a
+field is therefore indexed as text, and a `text` or `keyword` field (or a Solr
+string field) keeps `0.15e1`.
 
 To index it as a number, map the field in your template as `double`, or — to keep
 exact fixed-point precision — `scaled_float` (as `price` above). Elasticsearch's
 `coerce` (enabled by default for numeric types) converts the numeric string to a
 number at index time, so no value conversion is needed in the plugin.
+
+### Date and time columns (DATETIME, TIMESTAMP, DATE, TIME)
+
+`DATETIME` and `TIMESTAMP` values are sent as strings in the form of Ruby's
+`Time#to_s`, such as `"2026-01-01 00:00:00 +0000"`. mysql2 reads the time in the
+time zone of Fluentd, so the offset is that of Fluentd, and the time is right
+only when the values are in that time zone (for `TIMESTAMP`, when the MySQL
+session uses it). The fractional seconds are dropped, so a change only in them
+is not sent as an update. This applies to the rows of nested queries too.
+`DATE` values are sent as `"2026-01-01"`, and `TIME` values with the date
+2000-01-01, such as `"2000-01-01 12:34:56 +0000"`.
+
+Elasticsearch does not read the `Time#to_s` form with the default format of a
+`date` field, and rejects the document with a 400 parsing error; under dynamic
+mapping the field becomes `text`. To index it as a date, map the field with the
+format of this form:
+
+```json
+"updated_at": { "type": "date", "format": "yyyy-MM-dd HH:mm:ss Z" }
+```
 
 ## A tag that does not match `tag_format`
 
@@ -328,6 +350,9 @@ More details are described in [Tutorial-mysql_replicator.md](https://github.com/
 
 It replicates millions of records and/or multiple tables with multiple threads.  
 This architecture stores the hash table in a MySQL management table instead of Ruby memory.  
+The primary key of a setting must be a single integer column whose values fit in a
+signed `INT`: the management table stores it in an `INT` column, and the deletes are
+found by comparing the ids as numbers.  
 See the tutorial at [Tutorial-mysql_replicator_multi.md](https://github.com/y-ken/fluent-plugin-mysql-replicator/blob/master/Tutorial-mysql_replicator_multi.md)
 
 **Features**
