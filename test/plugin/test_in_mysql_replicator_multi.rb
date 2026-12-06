@@ -115,4 +115,16 @@ class MysqlReplicatorMultiInputTest < Test::Unit::TestCase
     assert_equal(2, skipped.size)
     assert_match(/mysql_replicator_multi: skipped 2 rows without the primary key\. :setting_name=>users :primary_key=>id$/, skipped.first)
   end
+
+  # With enable_retry 0, an error in the middle of the rows leaves the poll, and the rows skipped before it are
+  # logged all the same.
+  def test_rows_without_the_primary_key_are_logged_when_the_read_fails_after_them
+    table = Enumerator.new do |rows|
+      rows << {'id' => nil, 'name' => 'x'}
+      raise Mysql2::Error, 'Lost connection to MySQL server during query'
+    end
+    run_polls(setting, table)
+    assert_equal(1, logs('error').grep(/skipped 1 rows without the primary key/).size)
+    assert_equal(1, logs('error').grep(/Lost connection/).size)
+  end
 end

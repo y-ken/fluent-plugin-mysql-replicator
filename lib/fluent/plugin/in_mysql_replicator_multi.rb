@@ -134,11 +134,12 @@ module Fluent::Plugin
           ensure
             db.close if db
             nest_db.close if nest_db && !config['prepared_query'].nil?
-          end
-          if skipped_count > 0
-            @mutex.synchronize {
-              log.error "mysql_replicator_multi: skipped #{skipped_count} rows without the primary key. :setting_name=>#{config['name']} :primary_key=>#{primary_key}"
-            }
+            # Logged here, so that the count is not lost when an error leaves the poll.
+            if skipped_count > 0
+              @mutex.synchronize {
+                log.error "mysql_replicator_multi: skipped #{skipped_count} rows without the primary key. :setting_name=>#{config['name']} :primary_key=>#{primary_key}"
+              }
+            end
           end
           elapsed_time = sprintf("%0.02f", Time.now - start_time)
           @mutex.synchronize {
