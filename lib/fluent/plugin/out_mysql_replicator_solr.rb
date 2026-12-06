@@ -74,14 +74,29 @@ class Fluent::Plugin::MysqlReplicatorSolrOutput < Fluent::Plugin::Output
       # URI.escape was removed in Ruby 3.0. The core name is one segment of the path.
       url = "http://#{@host}:#{@port}/solr/#{ERB::Util.url_encode(core_name)}"
       solr_connection[url] = RSolr.connect(:url => url) if solr_connection[url].nil?
+      id = solr_id(record, id_key)
       if tag_parts['event'] == 'delete'
-        solr_connection[url].delete_by_id record[id_key]
+        if id.nil? && id_key.to_s.include?(',')
+          log.warn "mysql_replicator_solr: a delete is skipped, as a column of the composite primary key is missing or NULL: #{id_key}"
+          next
+        end
+        solr_connection[url].delete_by_id id
       else
         message = Hash[record.map{ |k, v| [k.to_sym, v] }]
-        message[:id] = record[id_key] if id_key && record[id_key]
+        message[:id] = id if id
         solr_connection[url].add message
       end
     end
     solr_connection.each_value(&:commit)
+  end
+
+  # The Solr id of a record. A composite primary key (such as tenant_id,id, which the input puts in the tag) gives the
+  # values of its columns joined with ",", as the _id of the Elasticsearch output, so that rows that share one column
+  # do not overwrite each other. It is nil when a column is missing or NULL. A single column gives its value as it is.
+  def solr_id(record, id_key)
+    return nil if id_key.nil?
+    return record[id_key] unless id_key.include?(',')
+    values = id_key.split(',').map {|column| record[column] }
+    values.any?(&:nil?) ? nil : values.join(',')
   end
 end
