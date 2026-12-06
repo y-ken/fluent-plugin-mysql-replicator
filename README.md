@@ -288,7 +288,7 @@ index, the status and the type of the error, without the values).
 document fails with 429 (for example, a full write queue, or an index blocked by
 the disk flood-stage watermark) or a 5xx:
 
-* `false` (the default, as in 1.4.x): the failed documents are only logged, and
+* `false` (the default, as in 1.4.1): the failed documents are only logged, and
   the output goes on with the next chunks. The documents are not written.
 * `true`: the output writes the whole chunk again, with the retry and backoff of
   `<buffer>`. Each action has the `_id` of its primary key and the actions keep
@@ -309,7 +309,8 @@ With `retry_bulk_item_errors true`:
   is not written again, as Elasticsearch would add another copy of that document
   on each try. A warning says so.
 * Chunks keep their order only with one flush thread (`flush_thread_count 1`, the
-  default).
+  default). With more, a chunk written again can put back an older version of a
+  document that a later chunk has already written.
 
 ### Keeping the chunks that cannot be written
 

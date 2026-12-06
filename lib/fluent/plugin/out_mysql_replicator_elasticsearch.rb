@@ -32,7 +32,7 @@ class Fluent::Plugin::MysqlReplicatorElasticsearchOutput < Fluent::Plugin::Outpu
   config_param :use_legacy_template, :bool, :default => false
 
   # Whether a chunk is written again when documents of its bulk request failed with 429 or 5xx. Off by default: the
-  # failed documents are logged and the later chunks go on, as in 1.4.x. On, Fluentd retries the chunk, and the later
+  # failed documents are logged and the later chunks go on, as in 1.4.1. On, Fluentd retries the chunk, and the later
   # chunks wait for it, for every index of the output.
   config_param :retry_bulk_item_errors, :bool, :default => false
 

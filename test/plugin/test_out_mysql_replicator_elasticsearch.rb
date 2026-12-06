@@ -788,7 +788,7 @@ class MysqlReplicatorElasticsearchOutput < Test::Unit::TestCase
     indices
   end
 
-  # By default, as in 1.4.x, the failed document is only logged, and the next chunk is written.
+  # By default, as in 1.4.1, the failed document is only logged, and the next chunk is written.
   def test_by_default_a_document_that_failed_with_429_is_logged_and_the_next_chunk_is_written
     assert_equal(['failing', 'working'], write_a_failing_and_a_working_chunk(''))
     assert_equal(1, log_lines('error').grep(/1 of 1 documents failed in a bulk request: index=myindex status=429/).size)
