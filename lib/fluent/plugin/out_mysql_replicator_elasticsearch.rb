@@ -160,8 +160,8 @@ class Fluent::Plugin::MysqlReplicatorElasticsearchOutput < Fluent::Plugin::Outpu
     request.body = bulk_message.join("\n")
     response = new_http.request(request)
     response.value
-    failed = log_bulk_errors(response.body)
-    raise_retriable_bulk_errors(failed, without_id) if @retry_bulk_item_errors
+    failed = collect_and_log_bulk_failures(response.body)
+    raise_if_chunk_needs_retry(failed, without_id) if @retry_bulk_item_errors
   end
 
   # Raised when documents of a bulk request failed with 429 or 5xx and retry_bulk_item_errors is on, so that Fluentd
@@ -200,7 +200,7 @@ class Fluent::Plugin::MysqlReplicatorElasticsearchOutput < Fluent::Plugin::Outpu
   # error, and reports them per document in "items". Log them, so that they are not lost silently. Only the index, the
   # status and the type of the error are logged: the reason of the error can contain a part of the value of a field
   # ("Preview of field's value"), and the _id can be built from the values of the primary key. Returns the failed items.
-  def log_bulk_errors(body)
+  def collect_and_log_bulk_failures(body)
     # Most responses have no errors, and a response has an item per document, so it is parsed only when it has some.
     return [] unless body.to_s.include?('"errors":true')
     result = JSON.parse(body)
@@ -231,8 +231,8 @@ class Fluent::Plugin::MysqlReplicatorElasticsearchOutput < Fluent::Plugin::Outpu
   # the chunk retried. A document without an _id (its primary key is missing or NULL) gets a new one from Elasticsearch
   # each time it is written, so a chunk with one is not written again: if that document was written, each try would
   # add a copy of it. Whether it was written is not checked, so this applies even when it failed.
-  def raise_retriable_bulk_errors(failed, without_id = 0)
-    # A status that is not an Integer, or out of the range of 5xx, is only logged (by log_bulk_errors).
+  def raise_if_chunk_needs_retry(failed, without_id = 0)
+    # A status that is not an Integer, or out of the range of 5xx, is only logged (by collect_and_log_bulk_failures).
     retriable = failed.map {|item| item['status'] }.grep(Integer).select {|status| status == 429 || status.between?(500, 599) }
     return if retriable.empty?
     # Not Array#tally, which Ruby 2.6 and earlier do not have.
