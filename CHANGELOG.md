@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.4.1] - 2026-12-06
 
+No settings need to change, but the Elasticsearch output writes differently in
+two cases. Rows whose primary key is not valid UTF-8 are skipped, deletes
+included. ([#61]) And a temporary failure of `GET /`, or of the template API
+when `template_name` is set, now pauses the writes, and Fluentd retries the
+chunk, where 1.4.0 still sent the bulk request. ([#64])
+
 ### Fixed
 - Elasticsearch output: it could not be loaded on Fluentd 1.20.1, which no
   longer bundles yajl-ruby (`cannot load such file -- yajl`). It now uses the
@@ -23,28 +29,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     bytes would give different rows the same `_id`. The other rows of the chunk
     are written. With yajl, Elasticsearch rejected the whole bulk request for
     most such keys, so the other rows were not written either.
-- Solr output: every write failed on Ruby 3.0 and later. Building the core URL
-  raised `NoMethodError` (`URI.escape` was removed in Ruby 3.0), and so did the
-  commit at the end of the write. Fluentd does not retry a `NoMethodError`, so
-  the chunk went to the backup directory or to `<secondary>`. ([#62])
+- Solr output: every write failed. On Ruby 3.0 and later, building the core URL
+  raised `NoMethodError` (`URI.escape` was removed in Ruby 3.0), so nothing
+  reached Solr. On older Ruby, the updates could reach Solr, and then the commit
+  at the end of the write raised `NoMethodError`. Fluentd does not retry a
+  `NoMethodError`: it sent the chunk to an eligible `<secondary>` or to the
+  backup directory, or discarded it with `disable_chunk_backup true`. ([#62])
 - Elasticsearch and Solr outputs: a chunk with a record whose tag does not match
   `tag_format` now fails with `Fluent::UnrecoverableError` and a message that
   names the tags (up to ten, with their counts), `tag_format` and the number of
-  records, instead of `NoMethodError` (`undefined method '[]' for nil`). As
-  before, Fluentd moves the whole chunk at once, without retrying it, to the
-  backup directory or to `<secondary>`: the records of the chunk whose tag
-  matches are not written either. ([#63])
+  records, instead of `NoMethodError` (`undefined method '[]' for nil`). Both
+  outputs now check every tag before they send anything, so the records of the
+  chunk whose tag matches are not written either. As before, Fluentd does not
+  retry the chunk: it sends it to an eligible `<secondary>` or to the backup
+  directory, or discards it with `disable_chunk_backup true`. ([#63])
 - Elasticsearch output: the version detection and the index template install are
   tried again after a failure that can go away. Before, one failed `GET /` on the
   first write, for example while Elasticsearch was starting, made the output send
   `_type` until a restart, which Elasticsearch 8 and 9 reject, so no chunk was
   written to them; and a template install that failed once was never tried again, so new
-  indices got dynamic mapping. ([#64])
+  indices could get dynamic mapping. ([#64])
   - When `GET /` or a request to the template API fails with a connection error,
     a 429 or a 5xx, the write logs a warning and fails without sending the bulk
-    request, and Fluentd retries the chunk, which tries the version and the
-    template again. So `_type` is not guessed, and no index is created with
-    dynamic mapping before the template is in.
+    request, and Fluentd retries the chunk. A version that was detected is
+    kept, so if only the template failed, only the template is tried again. So
+    `_type` is not guessed, and no index is created with dynamic mapping before
+    the template is in.
   - While only the template API keeps failing this way, no bulk request is sent
     at all, where 1.4.0 went on writing without the template. The chunks wait in
     the buffer: with a memory buffer (the default of this output) and no
@@ -52,25 +62,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     limit is reached, and with `retry_forever` they stay queued and new input can
     fill the buffer.
   - Any other failure, such as 403 on `GET /` for a user without the `monitor`
-    privilege, 400 for a broken template or a `template_file` that cannot be
-    read, is logged once as an error and not tried again until a restart, and
-    the bulk request is sent, as before: with `_type` (assuming 6.x) when the
-    version is unknown, and without the template.
+    privilege, 403 on the check for an existing template (1.4.0 then sent the
+    template anyway), 400 for a broken template or a `template_file` that cannot
+    be read, is logged once as an error and not tried again until a restart. If
+    the version detection fails this way, the output sends `_type` (assuming
+    6.x) and skips a composable template. If the template install fails this
+    way, the writes go on without the template.
   - The tags are checked before any request to Elasticsearch, so a chunk with a
-    tag that does not match `tag_format` still goes to the backup at once while
-    `GET /` or the template API fails.
+    tag that does not match `tag_format` still fails at once, without a retry,
+    while `GET /` or the template API fails.
   - With `flush_thread_count` 2 or more, the version is detected and the template
     installed once, and the other flushes wait for them before they send their
     bulk requests.
 - Elasticsearch output: documents that failed in a bulk request were dropped
-  without a log. Elasticsearch answers 200 with `"errors": true` when some
+  without a log. Elasticsearch answers 200 with `"errors":true` when some
   documents fail, for example on a mapping error. The output now logs one error
   per such request, with the number of failed documents and, for up to five of
   them, the index, the status and the error type. The `_id` and the reason of the
   error are not logged, as they can contain values of the row. A delete that
   answers 404 is not counted as failed. The failed documents are still not
-  retried, and a response that cannot be read gives one warning, without
-  failing the write.
+  retried. If a response has `"errors":true` but cannot be read, one warning is
+  logged instead, and the write does not fail.
   ([#65])
 
   ```
