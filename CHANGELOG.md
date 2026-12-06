@@ -5,7 +5,7 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.4.1] - 2026-11-09
+## [1.4.1] - 2026-12-06
 
 ### Fixed
 - Elasticsearch output: it could not be loaded on Fluentd 1.20.1, which no
@@ -25,8 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     most such keys, so the other rows were not written either.
 - Solr output: every write failed on Ruby 3.0 and later. Building the core URL
   raised `NoMethodError` (`URI.escape` was removed in Ruby 3.0), and so did the
-  commit at the end of the write, so the chunk was retried and never committed.
-  ([#62])
+  commit at the end of the write. Fluentd does not retry a `NoMethodError`, so
+  the chunk went to the backup directory or to `<secondary>`. ([#62])
 - Elasticsearch and Solr outputs: a chunk with a record whose tag does not match
   `tag_format` now fails with `Fluent::UnrecoverableError` and a message that
   names the tags (up to ten, with their counts), `tag_format` and the number of
@@ -68,8 +68,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   per such request, with the number of failed documents and, for up to five of
   them, the index, the status and the error type. The `_id` and the reason of the
   error are not logged, as they can contain values of the row. A delete that
-  answers 404 is not counted. The failed documents are still not retried, and a
-  response that cannot be read gives one warning, without failing the write.
+  answers 404 is not counted as failed. The failed documents are still not
+  retried, and a response that cannot be read gives one warning, without
+  failing the write.
   ([#65])
 
   ```
@@ -81,6 +82,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   log and on where the chunk goes. ([#63]) It also says what happens when the
   version detection or the template install fails, and that the template is
   installed on the first write, not on startup.
+- The README and the tutorials are updated for Fluentd v1 and fluent-package.
+  The README lists the tested versions of Ruby, Fluentd and Elasticsearch and
+  documents nested documents. The gem summary is rewritten too. ([#60])
 
 ### CI
 - The install-smoke jobs load the output plugins too, so that a library that
@@ -212,6 +216,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 [#43]: https://github.com/y-ken/fluent-plugin-mysql-replicator/issues/43
 [#45]: https://github.com/y-ken/fluent-plugin-mysql-replicator/pull/45
 [#48]: https://github.com/y-ken/fluent-plugin-mysql-replicator/pull/48
+[#60]: https://github.com/y-ken/fluent-plugin-mysql-replicator/pull/60
 [#61]: https://github.com/y-ken/fluent-plugin-mysql-replicator/pull/61
 [#62]: https://github.com/y-ken/fluent-plugin-mysql-replicator/pull/62
 [#63]: https://github.com/y-ken/fluent-plugin-mysql-replicator/pull/63
