@@ -286,7 +286,7 @@ index, the status and the type of the error, without the values).
 
 `retry_bulk_item_errors` (bool, default `false`) decides what happens when a
 document fails with 429 (for example, a full write queue, or an index blocked by
-the disk flood-stage watermark) or a 5xx:
+the disk flood-stage watermark on Elasticsearch 7.7 and later) or a 5xx:
 
 * `false` (the default, as in 1.4.1): the failed documents are only logged, and
   the output goes on with the next chunks. The documents are not written.
