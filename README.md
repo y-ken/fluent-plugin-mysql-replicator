@@ -176,9 +176,17 @@ than one column are supported:
 ```
 
 Change detection (insert/update/delete) then keys on the combination of those
-columns, and the Elasticsearch document `_id` becomes their values joined by `,`
-(e.g. `10,7`). A single-column `primary_key` (the default `id`) behaves exactly
-as before.
+columns, and the Elasticsearch document `_id` and the Solr `id` become their
+values joined by `,` (e.g. `10,7`). A single-column `primary_key` (the default
+`id`) behaves exactly as before.
+
+> **Solr with a composite key:** the joined value replaces the row's own `id`
+> column in the Solr `id` field, so the core's `uniqueKey` must be the `id` field,
+> of a string type.
+> Before v1.5.0, such documents were written under the row's `id` column alone, so
+> clear and fully replicate the core after upgrading; otherwise the old documents
+> stay and are never updated or deleted. A delete whose key has a missing or NULL
+> column is skipped with a warning. Key values must not contain `,`.
 
 This applies to `mysql_replicator`; `mysql_replicator_multi` still expects a
 single-column primary key.
