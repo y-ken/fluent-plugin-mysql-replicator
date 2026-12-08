@@ -150,7 +150,7 @@ module Fluent::Plugin
     def detect_insert_update(config, row)
       primary_key = config['primary_key']
       current_id = row[primary_key]
-      stored_hash = config['enable_loose_insert'] == 1 ? "" : get_stored_hash(config['name'], current_id)
+      stored_hash = config['enable_loose_insert'] == 1 ? "" : buffered_hashes[[config['name'], current_id]] || get_stored_hash(config['name'], current_id)
       current_hash = Digest::SHA1.hexdigest(row.flatten.join)
 
       event = nil
@@ -216,8 +216,14 @@ module Fluent::Plugin
       when :insert
         add_hash_table_buffer(opts[:setting_name], opts[:id], opts[:hash])
       when :update
+        # A row whose hash still waits in the buffer is not in hash_tables yet: the new hash goes to the buffer too, and
+        # the INSERT writes the last one.
+        return add_hash_table_buffer(opts[:setting_name], opts[:id], opts[:hash]) if buffered_hashes.include?([opts[:setting_name], opts[:id]])
         query = "UPDATE hash_tables SET setting_query_hash = '#{opts[:hash]}' WHERE setting_name = '#{opts[:setting_name]}' AND setting_query_pk = '#{opts[:id]}'"
       when :delete
+        # A deleted row that comes back before the buffer is written is sent as an insert again, as it was before the
+        # buffer was compared. Its tuple stays in the buffer, as before.
+        opts[:ids].each {|id| buffered_hashes.delete([opts[:setting_name], id]) }
         query = "DELETE FROM hash_tables WHERE setting_name = '#{opts[:setting_name]}' AND setting_query_pk IN(#{opts[:ids].join(',')})"
       end
       @manager_db.query(query) unless query.nil?
@@ -233,7 +239,14 @@ module Fluent::Plugin
 
     def add_hash_table_buffer(setting_name, id, hash)
       @hash_table_bulk_insert << "('#{setting_name}','#{id}','#{hash}')"
+      buffered_hashes[[setting_name, id]] = hash
       flush_hash_table if @hash_table_bulk_insert.size >= @bulk_insert_count
+    end
+
+    # The hashes in the buffer that are not written to hash_tables yet, by [setting name, primary key]. A row is
+    # compared with them first, so that a new row is sent once, and not on each poll until the buffer is written.
+    def buffered_hashes
+      @buffered_hashes ||= {}
     end
 
     def hash_table_flusher
@@ -266,6 +279,7 @@ module Fluent::Plugin
         ON DUPLICATE KEY UPDATE setting_query_hash = VALUES(setting_query_hash)"
       @manager_db.query(query)
       @hash_table_bulk_insert.clear
+      buffered_hashes.clear
       @hash_table_bulk_insert_last_time = Time.now
     end
 
