@@ -7,14 +7,16 @@ database server, and can replicate one or many tables into Elasticsearch or Solr
 
 ## Requirements
 
-The current release is tested against:
+| Component              | Required                | Tested in CI |
+|------------------------|-------------------------|--------------|
+| Ruby                   | 3.2 or later            | 3.2, 3.3, 3.4, 4.0 |
+| Fluentd                | 1.13.2 or later (v1.x)  | 1.13.2 on Ruby 3.2; the newest release for each Ruby (1.19 on Ruby 3.2, which Fluentd 1.20 no longer supports); [fluent-package](https://www.fluentd.org/download/fluent_package) v6 LTS (bundles Fluentd 1.19) |
+| Elasticsearch (output) | 6.x – 9.x               | 6.8, 7.17, 8.19, 9.5 |
 
-| Component              | Versions |
-|------------------------|----------|
-| Ruby                   | 3.2, 3.3, 3.4, 4.0 |
-| Fluentd                | v1.x, including [fluent-package](https://www.fluentd.org/download/fluent_package) v6 LTS (bundles Fluentd 1.19) |
-| Elasticsearch (output) | 6.x – 9.x |
+Fluentd 1.13.2 is the oldest release that this plugin supports, checked on Ruby
+3.2. A newer Ruby may need a newer Fluentd, as an older Fluentd may not run on it.
 
+On Ruby 2.2 to 3.1, use 1.4.x (`gem install fluent-plugin-mysql-replicator -v '~> 1.4.0'`).
 Older 0.6.x / 1.0.x releases ran on Fluentd v0.12 / v0.14 and Ruby >= 2.1, with
 td-agent (now end-of-life) as the packaged distribution.
 
