@@ -5,7 +5,7 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.4.1] - 2026-12-06
+## [1.4.1] - 2026-12-08
 
 No settings need to change, but the Elasticsearch output writes differently in
 two cases. Rows whose primary key is not valid UTF-8 are skipped, deletes
