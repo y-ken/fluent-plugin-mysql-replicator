@@ -299,6 +299,92 @@ The backup directory is `backup/` under the `root_dir` of `<system>`, or under
 same. With `disable_chunk_backup true` in `<buffer>`, the chunk is thrown away
 instead.
 
+## Documents that fail in a bulk request
+
+Elasticsearch answers a bulk request with 200 even when some of its documents
+fail, and reports them per document. The Elasticsearch output logs them (the
+index, the status and the type of the error, without the values).
+
+`retry_bulk_item_errors` (bool, default `false`) decides what happens when a
+document fails with 429 (for example, a full write queue, or an index blocked by
+the disk flood-stage watermark on Elasticsearch 7.7 and later) or a 5xx:
+
+* `false` (the default, as in 1.4.1): the failed documents are only logged, and
+  the output goes on with the next chunks. The documents are not written.
+* `true`: the output writes the whole chunk again, with the retry and backoff of
+  `<buffer>`. Each action has the `_id` of its primary key and the actions keep
+  their order, so writing the chunk again leaves the same documents.
+
+A document that fails with another 4xx, such as a mapping error, is only logged
+with either setting.
+
+With `retry_bulk_item_errors true`:
+
+* While a chunk is written again, the chunks after it wait, including those for
+  other indices. If an index keeps failing with 429 or 5xx, writing stops for all
+  the indices of that output until `retry_timeout` (72 hours by default) or
+  `retry_max_times`, and then Fluentd drops every chunk of its queue. Configure
+  `<secondary>` to keep them (see below), and watch the log for "writing the
+  chunk again". With `retry_forever true`, Fluentd keeps writing the chunk again
+  while its documents fail with 429 or 5xx, and does not write it to
+  `<secondary>`.
+* Use a file buffer, as in the example below. With a memory buffer (the
+  default), stopping or restarting Fluentd while a chunk waits for its retry
+  drops that chunk and the chunks after it, and Fluentd does not log that they
+  are lost. `<secondary>` does not keep them.
+* A chunk with a document that has no `_id` (its primary key is missing or NULL)
+  is not written again, as Elasticsearch could add another copy of that document
+  on each try (when that document was written). A warning says so.
+* Chunks keep their order only with one flush thread (`flush_thread_count 1`, the
+  default). With more, a chunk written again can put back an older version of a
+  document that a later chunk has already written.
+
+### Keeping the chunks that cannot be written
+
+Fluentd moves a chunk to the backup directory only on an unrecoverable error,
+such as a tag that does not match `tag_format`. With `retry_bulk_item_errors
+true`, a chunk that keeps failing with 429 or 5xx is retried, and when the
+retries run out, Fluentd logs "Hit limit for retries. dropping all chunks in the
+buffer queue." and drops it with every other chunk of the queue. With a file
+buffer, Fluentd 1.19 and later first copy the files of these chunks to
+`buffer/<@id>` under the `root_dir` of `<system>`, or under `/tmp/fluent`
+without it (Fluentd 1.20 can limit this with `evacuate_limit_size`). Putting
+them back after later chunks are written can undo the changes and deletes of
+the later chunks. With
+`<secondary>`, Fluentd writes such a chunk there instead, before the retries run
+out (after `retry_secondary_threshold`, 80% of the time the retries can take:
+`retry_timeout`, or the total wait of `retry_max_times` retries if it is
+shorter), and goes on with the next chunk:
+
+```
+<match replicator.**>
+  @type mysql_replicator_elasticsearch
+  @id es_out
+  host localhost
+  port 9200
+  retry_bulk_item_errors true
+  <buffer>
+    @type file
+    path /var/log/fluent/buffer/es_out
+    # or retry_timeout 1h
+    retry_max_times 10
+  </buffer>
+  <secondary>
+    @type secondary_file
+    directory /var/log/fluent/failed/es_out
+    basename failed.${chunk_id}
+  </secondary>
+</match>
+```
+
+With `retry_max_times 2`, for example, the chunk is written to the primary twice,
+and then to a file such as `/var/log/fluent/failed/es_out/failed.65f6d6eaa7a8b280badcf01904593cea.0`,
+with the log line "retry succeeded by secondary." The file holds the whole chunk,
+including the documents of other indices that were written.
+
+The chunks are not sent to `@ERROR` instead: without a `<label @ERROR>`, Fluentd
+writes each error event, with the values of the record, to its log.
+
 ## Output example
 
 An example of detecting insert/update/delete events.
