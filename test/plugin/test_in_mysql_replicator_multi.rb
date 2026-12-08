@@ -162,4 +162,78 @@ class MysqlReplicatorMultiInputTest < Test::Unit::TestCase
     _, second = run_polls(setting, users(1, 2, 3), users(1, 2, 2, 3))
     assert_equal([], second)
   end
+
+  # Deletes were found from the gaps between consecutive rows, which needed the rows in ascending order of the
+  # primary key. With rows in another order, rows that are still there were sent as deleted, and inserted again later
+  # in the same poll. Deletes are now the ids of hash_tables that the poll did not return.
+  def test_rows_out_of_order_are_not_deleted_and_a_deleted_row_is
+    unordered = setting('query' => 'SELECT id, name FROM users')
+    _, second, third, fourth = run_polls(unordered, users(1, 2, 3, 4, 5), users(1, 5, 3, 4, 2), users(4, 1, 5, 3), users(4, 1, 5, 3))
+    assert_equal([], second)
+    assert_equal([['replicator.users.delete.id', {'id' => 2}]], third)
+    assert_equal([], fourth)
+    assert_empty(logs('warn'))
+  end
+
+  # With enable_retry, a poll that fails after some rows sends no deletes, even when its rows came in ascending order:
+  # the query needs no ORDER BY, so a row that it did not return yet (2 here) cannot be told from a deleted one. The
+  # next poll that reads every row sends the deletes.
+  def test_poll_that_fails_in_the_middle_sends_no_deletes
+    hash_tables = FakeHashTables.new
+    failing = -> { Enumerator.new {|y| users(1, 3).each {|row| y << row }; raise Mysql2::Error, 'Lost connection to MySQL server during query' } }
+    _, second, third = run_polls(setting('enable_retry' => 1), users(1, 2, 3, 4, 5), failing, users(1, 3, 2, 5), hash_tables: hash_tables)
+    assert_equal([], deletes(second))
+    assert_equal([4], deletes(third))
+    assert_equal([1, 2, 3, 5], hash_tables.rows.keys.map(&:last).sort)
+  end
+
+  # One query on hash_tables for each poll finds the deletes, however sparse the ids are. The gaps between
+  # consecutive ids each sent a query before.
+  def test_deletes_are_found_with_one_query_for_each_poll
+    hash_tables = FakeHashTables.new
+    queries = []
+    hash_tables.define_singleton_method(:call) do |sql|
+      queries << sql if sql.include?('SELECT SQL_NO_CACHE setting_query_pk')
+      super(sql)
+    end
+    _, second = run_polls(setting, users(1, 10, 20, 30, 40), users(1, 10, 30, 40), hash_tables: hash_tables)
+    assert_equal([20], deletes(second))
+    assert_equal(2, queries.size)
+  end
+
+  # enable_loose_delete sent the ids in each gap between consecutive rows as deleted, without looking at hash_tables,
+  # including ids that never existed, on every poll. One query on hash_tables now finds the deletes, so it has no
+  # effect.
+  def test_loose_delete_sends_no_ids_that_are_not_in_hash_tables
+    _, second = run_polls(setting('enable_loose_delete' => 1), users(1, 5), users(1, 5))
+    assert_equal([], second)
+  end
+
+  # The ids of a poll are kept as ranges of consecutive ids, in any order, with duplicates.
+  def test_seen_ids
+    seen = Fluent::Plugin::MysqlReplicatorMultiInput::SeenIds.new
+    [5, 6, 7, 7, 10, 2, 3, 4, 20, 1, 6, 15].each {|id| seen << id }
+    seen.finish
+    assert_equal([1, 2, 3, 4, 5, 6, 7, 10, 15, 20], (0..21).select {|id| seen.include?(id) })
+    ascending = Fluent::Plugin::MysqlReplicatorMultiInput::SeenIds.new
+    (1..1000).each {|id| ascending << id }
+    ascending << 2000
+    assert_equal([[1, 2000], [1000, 2000], []], %i[@starts @ends @others].map {|name| ascending.instance_variable_get(name) })
+  end
+
+  # A failure of the manager database while the deletes are found or written must not stop the poller.
+  def test_failure_to_write_the_deletes_does_not_stop_polling
+    hash_tables = FakeHashTables.new
+    failing = false
+    hash_tables.define_singleton_method(:call) do |sql|
+      raise Mysql2::Error, 'Lost connection to MySQL server during query' if failing && sql.start_with?('DELETE')
+      super(sql)
+    end
+    second = -> { failing = true; users(1, 3) }
+    third = -> { failing = false; users(1, 3) }
+    polls = run_polls(setting, users(1, 2, 3), second, third, hash_tables: hash_tables)
+    assert_equal([[2], [2]], polls[1..2].map {|events| deletes(events) })
+    assert_false(hash_tables.rows.has_key?(['users', 2]))
+    assert_equal(1, logs('error').grep(/failed to detect or remove the deleted rows/).size)
+  end
 end
