@@ -1,6 +1,7 @@
 require 'mysql2'
 require 'digest/sha1'
 require 'json'
+require 'time'
 require 'fluent/plugin/input'
 
 module Fluent::Plugin
@@ -28,6 +29,10 @@ module Fluent::Plugin
     # when the destination cannot store JSON objects (e.g. Solr).
     config_param :json_columns, :array, :default => []
     config_param :tag, :string, :default => nil
+    # The form of DATETIME, TIMESTAMP, TIME and DECIMAL values, which mysql2 gives as Time and BigDecimal, and cannot
+    # cross the buffer as they are. to_s (the default) is Ruby's to_s, such as "2026-01-01 00:00:00 +0900" and
+    # "0.15e1". iso8601 gives "2026-01-01T00:00:00.100000+09:00", with the microseconds, and "1.5".
+    config_param :value_format, :enum, :list => [:to_s, :iso8601], :default => :to_s
 
     def configure(conf)
       super
@@ -37,7 +42,7 @@ module Fluent::Plugin
         raise Fluent::ConfigError, "mysql_replicator: missing 'tag' parameter. Please add following line into config like 'tag replicator.mydatabase.mytable.${event}.${primary_key}'"
       end
 
-      log.info "adding mysql_replicator worker. :tag=>#{tag} :query=>#{@query} :prepared_query=>#{@prepared_query} :interval=>#{@interval}sec :enable_delete=>#{enable_delete} :json_columns=>#{@json_columns}"
+      log.info "adding mysql_replicator worker. :tag=>#{tag} :query=>#{@query} :prepared_query=>#{@prepared_query} :interval=>#{@interval}sec :enable_delete=>#{enable_delete} :json_columns=>#{@json_columns} :value_format=>#{@value_format}"
     end
 
     def start
@@ -78,14 +83,15 @@ module Fluent::Plugin
         rows.each do |row|
           id = extract_id(row)
           current_ids << id
+          # The hash is taken from the values as they are sent, so that a change only in the microseconds is an update.
+          row.each {|k, v| row[k] = format_value(v) if v.is_a?(Time) || v.is_a?(Date) || v.is_a?(BigDecimal)}
           current_hash = Digest::SHA1.hexdigest(row.flatten.join)
-          row.each {|k, v| row[k] = v.to_s if v.is_a?(Time) || v.is_a?(Date) || v.is_a?(BigDecimal)}
           parse_json_columns!(row, @json_columns)
           row.select {|k, v| nested_query_value?(v) }.each do |k, v|
             row[k] = [] unless row[k].is_a?(Array)
             nest_rows, prepared_con = query(v.gsub(/\$\{([^\}]+)\}/, row[$1].to_s), prepared_con)
             nest_rows.each do |nest_row|
-              nest_row.each {|k, v| nest_row[k] = v.to_s if v.is_a?(Time) || v.is_a?(Date) || v.is_a?(BigDecimal)}
+              nest_row.each {|k, v| nest_row[k] = format_value(v) if v.is_a?(Time) || v.is_a?(Date) || v.is_a?(BigDecimal)}
               row[k] << nest_row
             end
             prepared_con.close
@@ -112,6 +118,9 @@ module Fluent::Plugin
             hash_delete_by_list(table_hash, deleted_ids)
             deleted_ids.each do |id|
               tag = format_tag(@tag, {:event => :delete})
+              # With iso8601, the key is sent in the form of the insert, so that the delete reaches the same document.
+              # The default sends it as mysql2 gives it, as before. The deletes are found from the keys as mysql2 gives them.
+              id = id.map {|v| v.is_a?(Time) || v.is_a?(Date) || v.is_a?(BigDecimal) ? format_value(v) : v } if @value_format == :iso8601
               emit_record(tag, Hash[@primary_key.zip(id)])
             end
           end
@@ -120,6 +129,13 @@ module Fluent::Plugin
         log.info "mysql_replicator: finished execution :tag=>#{tag} :rows_count=>#{rows_count} :elapsed_time=>#{elapsed_time} sec"
         sleep @interval
       end
+    end
+
+    # A DATE value (Date) is "2026-01-01" in both forms. A DATETIME before 0000-02-01 comes as a DateTime.
+    def format_value(v)
+      return v.to_s if @value_format == :to_s || v.instance_of?(Date)
+      return v.iso8601(6) unless v.is_a?(BigDecimal)
+      v.to_s('F').sub(/\.0\z/, '')
     end
 
     def hash_delete_by_list (hash, deleted_keys)

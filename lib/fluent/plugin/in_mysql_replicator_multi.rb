@@ -10,6 +10,7 @@ module Fluent::Plugin
       require 'mysql2'
       require 'digest/sha1'
       require 'json'
+      require 'time'
       super
     end
 
@@ -19,6 +20,12 @@ module Fluent::Plugin
     config_param :manager_password, :string, :default => '', :secret => true
     config_param :manager_database, :string, :default => 'replicator_manager'
     config_param :tag, :string, :default => nil
+    # The form of DATETIME, TIMESTAMP, TIME and DECIMAL values, which mysql2 gives as Time and BigDecimal, and cannot
+    # cross the buffer as they are. to_s (the default) is Ruby's to_s, such as "2026-01-01 00:00:00 +0900" and
+    # "0.15e1". iso8601 gives "2026-01-01T00:00:00.100000+09:00", with the microseconds, and "1.5". The hashes in
+    # hash_tables are taken from these strings, so a change of this option sends each row with such values again, once,
+    # as an update.
+    config_param :value_format, :enum, :list => [:to_s, :iso8601], :default => :to_s
 
     config_param :bulk_insert_count, :integer, :default => 50
     config_param :bulk_insert_timeout, :integer, :default => 10
@@ -98,12 +105,12 @@ module Fluent::Plugin
             end
             db = get_origin_connection(config)
             db.query(config['query']).each do |row|
-              row.each {|k, v| row[k] = v.to_s if v.is_a?(Time) || v.is_a?(Date) || v.is_a?(BigDecimal)}
+              row.each {|k, v| row[k] = format_value(v) if v.is_a?(Time) || v.is_a?(Date) || v.is_a?(BigDecimal)}
               parse_json_columns!(row, json_columns)
               row.select {|k, v| v.to_s.strip.match(/^SELECT[^\$]+\$\{[^\}]+\}/i) }.each do |k, v|
                 row[k] = [] unless row[k].is_a?(Array)
                 nest_db.query(v.gsub(/\$\{([^\}]+)\}/) {|matched| row[$1].to_s}).each do |nest_row|
-                  nest_row.each {|k, v| nest_row[k] = v.to_s if v.is_a?(Time) || v.is_a?(Date) || v.is_a?(BigDecimal)}
+                  nest_row.each {|k, v| nest_row[k] = format_value(v) if v.is_a?(Time) || v.is_a?(Date) || v.is_a?(BigDecimal)}
                   row[k] << nest_row
                 end
               end
@@ -164,6 +171,13 @@ module Fluent::Plugin
         emit_record(tag, row)
         update_hashtable({:event => event, :id => current_id, :setting_name => config['name'], :hash => current_hash})
       end
+    end
+
+    # A DATE value (Date) is "2026-01-01" in both forms. A DATETIME before 0000-02-01 comes as a DateTime.
+    def format_value(v)
+      return v.to_s if @value_format == :to_s || v.instance_of?(Date)
+      return v.iso8601(6) unless v.is_a?(BigDecimal)
+      v.to_s('F').sub(/\.0\z/, '')
     end
 
     def get_stored_hash(setting_name, id)

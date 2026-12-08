@@ -299,6 +299,56 @@ The backup directory is `backup/` under the `root_dir` of `<system>`, or under
 same. With `disable_chunk_backup true` in `<buffer>`, the chunk is thrown away
 instead.
 
+## The form of date, time and DECIMAL values (`value_format`)
+
+mysql2 reads `DATETIME`, `TIMESTAMP` and `TIME` values as Ruby `Time`, and
+`DECIMAL` values as `BigDecimal`, which cannot cross Fluentd's buffer, so both
+inputs send them as strings. `value_format` chooses the form, for the rows and the
+rows of nested queries:
+
+| Column | `value_format to_s` (default) | `value_format iso8601` |
+|--------|-------------------------------|------------------------|
+| `DATETIME`, `TIMESTAMP` | `"2026-01-01 00:00:00 +0900"` (Ruby's `Time#to_s`, without the fractional seconds) | `"2026-01-01T00:00:00.100000+09:00"` (ISO 8601 with microseconds) |
+| `TIME` | `"2000-01-01 12:34:56 +0900"` | `"2000-01-01T12:34:56.000000+09:00"` |
+| `DATE` | `"2026-01-01"` | `"2026-01-01"` |
+| `DECIMAL` | `"0.15e1"` (Ruby's `BigDecimal#to_s`) | `"1.5"` |
+
+```
+<source>
+  @type mysql_replicator
+  value_format iso8601
+  ...
+</source>
+```
+
+With `iso8601`:
+
+- The default format of an Elasticsearch `date` field reads `DATETIME` and
+  `TIMESTAMP` values. A `date` field mapped with a `format` for the `to_s` form
+  (such as `yyyy-MM-dd HH:mm:ss Z`) rejects them, so change the mapping first.
+- A change only in the fractional seconds is detected wherever a change of the
+  value is.
+- A `${column}` placeholder of a nested query is filled with the value in the same
+  form, so a nested query that matches the `to_s` form (such as `0.15e1` in a
+  string column) must be changed too.
+- `DECIMAL` values have no exponent. The trailing zeros are not kept, as
+  `BigDecimal` does not keep them: `1.50` is `"1.5"`, and `12` is `"12"`.
+- The offset is that of Fluentd, as mysql2 reads the time in its time zone.
+
+In `mysql_replicator_multi`, `value_format` is set in the `<source>` and applies to
+every setting. The hashes in `hash_tables` are taken from the values as they are
+sent, so after `value_format` changes, each row with a `DATETIME`, `TIMESTAMP`,
+`TIME` or `DECIMAL` value (in the row or in its nested rows) is sent again once, as
+an update (a setting with `enable_loose_insert` 1 sends every row as an insert
+anyway). `mysql_replicator` keeps its hashes in memory, so a change sends nothing
+more than the restart does.
+
+A primary key of such a column changes its form too, and with it the Elasticsearch
+`_id`, so the documents sent before the change stay next to the new ones. Do not
+change `value_format` for such a table without indexing it again. With `iso8601`,
+`mysql_replicator` sends the date, time and `DECIMAL` values of the key of a
+delete in the same form as those of the insert.
+
 ## Output example
 
 An example of detecting insert/update/delete events.
