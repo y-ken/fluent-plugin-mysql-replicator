@@ -235,6 +235,15 @@ class MysqlReplicatorInputTest < Test::Unit::TestCase
     assert_equal([['input.mysql.insert.id', {'id' => 1, 'name' => 'a'}]], first)
   end
 
+  # A result whose rows all lack the primary key is not an empty result, which deletes nothing. As before, the rows of
+  # the previous poll are deleted, for example when a LEFT JOIN finds none of them any more, and only once.
+  def test_rows_of_the_previous_poll_are_deleted_when_every_row_lacks_the_primary_key
+    no_key = [{'id' => nil, 'name' => 'a'}]
+    _, second, third = poll_tables(SIMPLE_CONFIG, [{'id' => 1, 'name' => 'a'}], no_key, no_key)
+    assert_equal([['input.mysql.delete.id', {'id' => 1}]], second)
+    assert_equal([], third)
+  end
+
   # One line for each poll, not for each row, as a LEFT JOIN can give many such rows on every poll.
   def test_rows_without_the_primary_key_are_logged_once_for_each_poll
     rows = [{'id' => nil, 'name' => 'x'}, {'id' => 1, 'name' => 'a'}, {'id' => nil, 'name' => 'y'}]

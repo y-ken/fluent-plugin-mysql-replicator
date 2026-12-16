@@ -120,7 +120,9 @@ module Fluent::Plugin
       end
       @ids = current_ids
       if @enable_delete
-        deleted_ids = detect_deleted_ids(previous_ids, current_ids)
+        # A result whose rows were all skipped is not an empty result, which deletes nothing: the rows of the previous
+        # poll are deleted, as when a row without the primary key stopped the poll.
+        deleted_ids = current_ids.empty? && skipped_count > 0 ? previous_ids : detect_deleted_ids(previous_ids, current_ids)
         if deleted_ids.count > 0
           hash_delete_by_list(@table_hash, deleted_ids)
           deleted_ids.each do |id|
