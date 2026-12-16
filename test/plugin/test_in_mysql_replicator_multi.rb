@@ -109,10 +109,14 @@ class MysqlReplicatorMultiInputTest < Test::Unit::TestCase
       end.tap {|c| managers << c }
     end
     polled = Queue.new
+    # The blocks below run on the instance, so the rows are made here.
+    rows = users(1)
     instance.define_singleton_method(:get_origin_connection) do |config, _reconnect = true|
-      FakeMysqlClient.new {|sql| polled << sql if sql == config['query']; users(1) }
+      FakeMysqlClient.new {|sql| polled << sql if sql == config['query']; rows }
     end
     instance.define_singleton_method(:emit_record) {|_tag, _record| }
+    # The threads wait a moment instead of the interval, so that they end soon after stop.
+    instance.define_singleton_method(:sleep) {|_seconds| Kernel.sleep(0.01) }
     instance.start
     [instance, managers, polled]
   end
@@ -128,5 +132,6 @@ class MysqlReplicatorMultiInputTest < Test::Unit::TestCase
       instance.stop
       instance.shutdown
     end
+    assert_empty(instance.log.out.logs.grep(/\[error\]/))
   end
 end
