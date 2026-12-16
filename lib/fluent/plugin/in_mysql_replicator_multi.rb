@@ -282,19 +282,23 @@ module Fluent::Plugin
     # A row that hash_tables cannot hold, such as a primary key out of the range of setting_query_pk (INT) or one that is
     # not a number, fails the whole statement, and would fail it on every flush, so that the rows of every setting
     # stay out of hash_tables. The rows are then written one by one, and the ones that fail that way are dropped.
-    # They are sent as inserts again on each poll. A failure of another kind keeps the buffer for the next flush.
+    # They are sent as inserts again on each poll. A failure of another kind keeps the rows not written yet for the next
+    # flush. Each row leaves the buffer once it is written or dropped, so that the next flush does not write an old hash
+    # over one that a poll has updated since.
     def write_hash_table_rows_one_by_one(error)
-      dropped = @hash_table_bulk_insert.count do |value|
+      dropped = 0
+      until @hash_table_bulk_insert.empty?
         begin
-          @manager_db.query(hash_table_insert_query([value]))
-          false
+          @manager_db.query(hash_table_insert_query([@hash_table_bulk_insert.first]))
         rescue Mysql2::Error => e
           raise unless hash_table_cannot_hold?(e)
-          true
+          dropped += 1
         end
+        @hash_table_bulk_insert.shift
       end
+    ensure
       # Without the message of MySQL, which can quote the value.
-      log.error "mysql_replicator_multi: dropped #{dropped} rows that hash_tables cannot hold, with MySQL error #{error.error_number} (SQLSTATE #{error.sql_state}); they are sent as inserts again on each poll. Check that setting_query_pk can hold the primary keys of the settings."
+      log.error "mysql_replicator_multi: dropped #{dropped} rows that hash_tables cannot hold, with MySQL error #{error.error_number} (SQLSTATE #{error.sql_state}); they are sent as inserts again on each poll. Check that setting_query_pk can hold the primary keys of the settings." if dropped > 0
     end
 
     # Errors in the data or the SQL (SQLSTATE class 22, 23, 21 or 42), "Data truncated" (1265, 01000), as for '12abc' or

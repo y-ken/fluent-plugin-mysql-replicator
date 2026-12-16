@@ -155,18 +155,23 @@ class MysqlReplicatorMultiInputTest < Test::Unit::TestCase
     assert_empty(instance.instance_variable_get(:@hash_table_bulk_insert))
   end
 
-  # A failure of another kind, such as a lost connection while the rows are written one by one, keeps the buffer.
-  def test_lost_connection_while_writing_rows_one_by_one_keeps_the_buffer
+  # A failure of another kind, such as a lost connection while the rows are written one by one, keeps the rows that
+  # are not written yet. The rows written before it leave the buffer, so that a later flush does not write their old
+  # hashes over the ones that a poll has updated since.
+  def test_lost_connection_while_writing_rows_one_by_one_keeps_the_rows_not_written
     inserts = 0
     instance, manager = instance_with_manager(CONFIG) do |sql|
       next [] unless sql.start_with?('INSERT')
       inserts += 1
-      raise Mysql2::Error.new("Out of range value", nil, 1264, '22003') if inserts == 1
+      next [] if inserts == 2
+      raise Mysql2::Error.new("Out of range value", nil, 1264, '22003') if inserts <= 3
       raise Mysql2::Error.new("Lost connection to MySQL server during query", nil, 2013, 'HY000')
     end
     instance.instance_variable_set(:@manager_db, manager)
-    instance.instance_variable_set(:@hash_table_bulk_insert, ["('users','1','h')"])
-    assert_raise(Mysql2::Error) { instance.flush_hash_table }
-    assert_equal(["('users','1','h')"], instance.instance_variable_get(:@hash_table_bulk_insert))
+    instance.instance_variable_set(:@hash_table_bulk_insert, ["('users','1','h')", "('big','3000000000','h')", "('users','2','h')"])
+    error = assert_raise(Mysql2::Error) { instance.flush_hash_table }
+    assert_equal(2013, error.error_number)
+    assert_equal(["('users','2','h')"], instance.instance_variable_get(:@hash_table_bulk_insert))
+    assert_equal(1, instance.log.out.logs.grep(/\[error\].*dropped 1 rows that hash_tables cannot hold/).size)
   end
 end
