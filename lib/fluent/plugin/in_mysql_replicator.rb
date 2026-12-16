@@ -82,7 +82,9 @@ module Fluent::Plugin
         end
       end
       rows, @con = query(@query, @con)
+      result_empty = true
       rows.each do |row|
+        result_empty = false
         id = extract_id(row)
         current_ids << id
         current_hash = Digest::SHA1.hexdigest(row.flatten.join)
@@ -113,8 +115,9 @@ module Fluent::Plugin
       end
       @con.close
       # An empty result does not delete every row (see detect_deleted_ids). Keep the previous ids as the baseline, so
-      # that the rows that do not come back are deleted when the query returns rows again.
-      @ids = current_ids unless current_ids.empty?
+      # that the rows that do not come back are deleted when the query returns rows again. This depends on the result,
+      # not on the ids: a result with rows replaces the baseline, even if none of its rows gave an id.
+      @ids = current_ids unless result_empty
       if @enable_delete
         deleted_ids = detect_deleted_ids(previous_ids, current_ids)
         if deleted_ids.count > 0
