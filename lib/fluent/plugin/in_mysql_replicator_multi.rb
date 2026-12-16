@@ -237,36 +237,75 @@ module Fluent::Plugin
     end
 
     def hash_table_flusher
-      begin
-        while @running
-          if @hash_table_bulk_insert.empty? || @bulk_insert_timeout > (Time.now - @hash_table_bulk_insert_last_time)
-            sleep @bulk_insert_timeout
-            next
-          end
-          @mutex.synchronize {
-            flush_hash_table
-          }
+      while @running
+        if @hash_table_bulk_insert.empty? || @bulk_insert_timeout > (Time.now - @hash_table_bulk_insert_last_time)
+          sleep @bulk_insert_timeout
+          next
         end
-        @mutex.synchronize {
-          flush_hash_table
-        }
-      rescue StandardError => e
-        @mutex.synchronize {
-          log.error "mysql_replicator_multi: failed to flush buffered query. :config=>#{masked_config}"
-          log.error "error: #{e.message}"
-          log.error e.backtrace.join("\n")
-        }
+        sleep @bulk_insert_timeout unless flush_hash_table_safely
       end
+      flush_hash_table_safely
+    end
+
+    # A failed flush, such as a timeout of the manager database, is logged, and the buffer stays for the next flush.
+    # Returns whether the flush succeeded.
+    def flush_hash_table_safely
+      @mutex.synchronize { flush_hash_table }
+      true
+    rescue StandardError => e
+      @mutex.synchronize {
+        log.error "mysql_replicator_multi: failed to flush buffered query."
+        log.error "error: #{e.message}"
+        log.error e.backtrace.join("\n")
+      }
+      false
     end
 
     def flush_hash_table
       return if @hash_table_bulk_insert.empty?
-      query = "INSERT INTO hash_tables (setting_name,setting_query_pk,setting_query_hash)
-        VALUES #{@hash_table_bulk_insert.join(',')}
-        ON DUPLICATE KEY UPDATE setting_query_hash = VALUES(setting_query_hash)"
-      @manager_db.query(query)
+      begin
+        @manager_db.query(hash_table_insert_query(@hash_table_bulk_insert))
+      rescue Mysql2::Error => e
+        raise unless hash_table_cannot_hold?(e)
+        write_hash_table_rows_one_by_one(e)
+      end
       @hash_table_bulk_insert.clear
       @hash_table_bulk_insert_last_time = Time.now
+    end
+
+    def hash_table_insert_query(values)
+      "INSERT INTO hash_tables (setting_name,setting_query_pk,setting_query_hash)
+        VALUES #{values.join(',')}
+        ON DUPLICATE KEY UPDATE setting_query_hash = VALUES(setting_query_hash)"
+    end
+
+    # A row that hash_tables cannot hold, such as a primary key out of the range of setting_query_pk (INT) or one that is
+    # not a number, fails the whole statement, and would fail it on every flush, so that the rows of every setting
+    # stay out of hash_tables. The rows are then written one by one, and the ones that fail that way are dropped.
+    # They are sent as inserts again on each poll. A failure of another kind keeps the rows not written yet for the next
+    # flush. Each row leaves the buffer once it is written or dropped, so that the next flush does not write an old hash
+    # over one that a poll has updated since.
+    def write_hash_table_rows_one_by_one(error)
+      dropped = 0
+      until @hash_table_bulk_insert.empty?
+        begin
+          @manager_db.query(hash_table_insert_query([@hash_table_bulk_insert.first]))
+        rescue Mysql2::Error => e
+          raise unless hash_table_cannot_hold?(e)
+          dropped += 1
+        end
+        @hash_table_bulk_insert.shift
+      end
+    ensure
+      # Without the message of MySQL, which can quote the value.
+      log.error "mysql_replicator_multi: dropped #{dropped} rows that hash_tables cannot hold, with MySQL error #{error.error_number} (SQLSTATE #{error.sql_state}); they are sent as inserts again on each poll. Check that setting_query_pk can hold the primary keys of the settings." if dropped > 0
+    end
+
+    # Errors in the data (SQLSTATE class 22, 23 or 21), a syntax error (1064) from a value with a quote, "Data truncated"
+    # (1265, 01000), as for '12abc' or a date, and "Incorrect integer value" (1366, HY000). Other errors of SQLSTATE class
+    # 42, such as a denied INSERT (1142) or a missing table (1146), are not caused by the rows, and keep the buffer.
+    def hash_table_cannot_hold?(error)
+      error.sql_state.to_s.start_with?('22', '23', '21') || [1064, 1265, 1366].include?(error.error_number)
     end
 
     # Parse the given columns' JSON string values into nested objects in place.
