@@ -174,4 +174,17 @@ class MysqlReplicatorMultiInputTest < Test::Unit::TestCase
     assert_equal(["('users','2','h')"], instance.instance_variable_get(:@hash_table_bulk_insert))
     assert_equal(1, instance.log.out.logs.grep(/\[error\].*dropped 1 rows that hash_tables cannot hold/).size)
   end
+
+  # An error of the account or the table, such as "INSERT command denied" (1142, 42000), is not a row that hash_tables
+  # cannot hold: the buffer stays for the next flush, as for a lost connection.
+  def test_insert_denied_keeps_the_buffer
+    instance, manager = instance_with_manager(CONFIG) do |sql|
+      next [] unless sql.start_with?('INSERT')
+      raise Mysql2::Error.new("INSERT command denied to user 'replicator'@'localhost' for table 'hash_tables'", nil, 1142, '42000')
+    end
+    instance.instance_variable_set(:@manager_db, manager)
+    instance.instance_variable_set(:@hash_table_bulk_insert, ["('users','1','h')", "('users','2','h')"])
+    assert_raise(Mysql2::Error) { instance.flush_hash_table }
+    assert_equal(["('users','1','h')", "('users','2','h')"], instance.instance_variable_get(:@hash_table_bulk_insert))
+  end
 end

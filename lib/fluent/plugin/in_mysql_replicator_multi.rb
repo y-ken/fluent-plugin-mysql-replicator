@@ -301,10 +301,11 @@ module Fluent::Plugin
       log.error "mysql_replicator_multi: dropped #{dropped} rows that hash_tables cannot hold, with MySQL error #{error.error_number} (SQLSTATE #{error.sql_state}); they are sent as inserts again on each poll. Check that setting_query_pk can hold the primary keys of the settings." if dropped > 0
     end
 
-    # Errors in the data or the SQL (SQLSTATE class 22, 23, 21 or 42), "Data truncated" (1265, 01000), as for '12abc' or
-    # a date, and "Incorrect integer value" (1366, HY000).
+    # Errors in the data (SQLSTATE class 22, 23 or 21), a syntax error (1064) from a value with a quote, "Data truncated"
+    # (1265, 01000), as for '12abc' or a date, and "Incorrect integer value" (1366, HY000). Other errors of SQLSTATE class
+    # 42, such as a denied INSERT (1142) or a missing table (1146), are not caused by the rows, and keep the buffer.
     def hash_table_cannot_hold?(error)
-      error.sql_state.to_s.start_with?('22', '23', '21', '42') || [1265, 1366].include?(error.error_number)
+      error.sql_state.to_s.start_with?('22', '23', '21') || [1064, 1265, 1366].include?(error.error_number)
     end
 
     # Parse the given columns' JSON string values into nested objects in place.
