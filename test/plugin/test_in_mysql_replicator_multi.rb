@@ -107,6 +107,20 @@ class MysqlReplicatorMultiInputTest < Test::Unit::TestCase
     assert_equal([['replicator.users.delete.id', {'id' => 2}]], second)
   end
 
+  # A row without its primary key is skipped before its nested queries, as MySQL rejects a nested query whose
+  # placeholder is empty, and the error would leave the poll before the rows after it.
+  def test_row_without_the_primary_key_runs_no_nested_query
+    nested = 'SELECT item FROM items WHERE user_id = ${id}'
+    table = [{'id' => nil, 'items' => nested}, {'id' => 1, 'items' => nested}]
+    origin = lambda do |sql|
+      raise Mysql2::Error, "You have an error in your SQL syntax near ''" if sql.end_with?('= ')
+      [{'item' => "item of #{sql[/\d+\z/]}"}]
+    end
+    first, = run_polls(setting('query' => 'SELECT id, items FROM users ORDER BY id'), table, origin: origin)
+    assert_equal([{'id' => 1, 'items' => [{'item' => 'item of 1'}]}], first.map(&:last))
+    assert_equal(1, logs('error').grep(/skipped 1 rows without the primary key/).size)
+  end
+
   # One line for each poll that has such rows, not for each row, as a LEFT JOIN can give many such rows on every poll.
   def test_rows_without_the_primary_key_are_logged_once_for_each_poll
     table = [{'id' => nil, 'name' => 'x'}] + users(1) + [{'id' => nil, 'name' => 'y'}]
