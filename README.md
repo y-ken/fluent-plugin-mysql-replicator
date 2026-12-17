@@ -217,19 +217,19 @@ How a value is put into the sub-query depends on where its placeholder is:
   `#`) is put in as it is too, and a quote in a comment does not start a string.
 
 The template is written by you, and only the values of the rows are untrusted.
-The escaping relies on reading the quotes of the template as MySQL does, which it
-cannot do in two cases; keep to these limits in a template with a quoted
+The escaping relies on reading the quotes and comments of the template as MySQL
+does, which it cannot always do; keep to these limits in a template with a quoted
 placeholder:
 
 * Do not use quoted placeholders when the `sql_mode` of the connection that runs
   the sub-query has `ANSI_QUOTES`. There `"..."` is an identifier: `"${name}"` is
   not escaped for one, and an identifier with a backslash, such as `"c\"`, is read
-  as a string that does not end there, so even a `'${name}'` after it is not
-  escaped.
-* Do not put a quote character in a versioned comment or a hint (`/*! ... */`,
-  `/*M! ... */` or `/*+ ... */`). Whether the server runs it or skips it depends
-  on its version or on where it is, and the quote is read as SQL in `/*!` and
-  `/*+` and as a comment in `/*M!`.
+  as a string that does not end there, so the quotes after it can be misread and
+  even a `'${name}'` after it can be put in without escaping.
+* Do not put a quote character or the start of a comment (`--`, `#` or `/*`) in a
+  versioned comment or a hint (`/*! ... */`, `/*M! ... */` or `/*+ ... */`).
+  Whether the server runs it or skips it depends on its version or on where it
+  is, and its text is read as SQL in `/*!` and `/*+` and as a comment in `/*M!`.
 
 Before 1.4.2, the values were put in as they were, even inside quotes. If a query
 escapes a value itself so that it can be quoted, such as

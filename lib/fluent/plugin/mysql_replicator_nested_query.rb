@@ -66,7 +66,7 @@ module Fluent
       PLACEHOLDER = /\$\{([^\}]+)\}/
       # A comment of MySQL. "--" starts one when a space or a control character follows, as in MySQL. "/*!" and "/*+"
       # are read as SQL (a versioned comment, which the server runs from its version on, and an optimizer hint), so
-      # they are not comments here; the README says not to put a quote in a versioned comment or a hint.
+      # they are not comments here; the README says not to put a quote or a comment in a versioned comment or a hint.
       COMMENT = %r{/\*(?![!+]).*?(?:\*/|\z)|--(?=[\s\x00-\x1f\x7f]|\z)[^\n]*|\#[^\n]*}m
 
       # Whether a backslash in a string is an escape in the session of the connection, which it is not with
