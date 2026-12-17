@@ -585,6 +585,9 @@ class MysqlReplicatorInputTest < Test::Unit::TestCase
                  nested_queries_for("SELECT * FROM item -- the owner's items\nWHERE ${cond} AND name = '${name}'"))
     assert_equal(["SELECT * FROM item # the owner's items\nWHERE owner = 'alice'"],
                  nested_queries_for("SELECT * FROM item # the owner's items\nWHERE ${cond}"))
+    # MySQL starts a "--" comment before any control character, such as a vertical tab.
+    assert_equal(["SELECT * FROM item --\vthe owner's items\nWHERE name = 'O\\'Brien'"],
+                 nested_queries_for("SELECT * FROM item --\vthe owner's items\nWHERE name = '${name}'"))
   end
 
   # With NO_BACKSLASH_ESCAPES, a backslash in a string of the nested query is a character, and does not escape the
