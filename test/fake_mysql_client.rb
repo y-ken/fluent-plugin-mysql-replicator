@@ -30,12 +30,12 @@ class FakeMysqlClient
     @unread = FakeResult.new(rows) { @unread = nil }
   end
 
-  # The escape of a real client on a session without NO_BACKSLASH_ESCAPES. The values escaped by this client are
-  # recorded.
+  # The escape of a real client, which only doubles the quotes once the session has NO_BACKSLASH_ESCAPES. The values
+  # escaped by this client are recorded.
   def escape(value)
     raise Mysql2::Error, 'MySQL client is not connected' if @closed
     escaped << value
-    Mysql2::Client.escape(value)
+    @queries.any? {|q| q.include?('NO_BACKSLASH_ESCAPES') } ? value.gsub("'", "''") : Mysql2::Client.escape(value)
   end
 
   def escaped
