@@ -208,6 +208,10 @@ How a value is put into the sub-query depends on where its placeholder is:
   column. With `ANSI_QUOTES` in the `sql_mode`, `"${name}"` is an identifier and
   not a string, and a value in it is not escaped for an identifier: use
   `'${name}'` there.
+  Without `NO_BACKSLASH_ESCAPES`, a backslash right before a placeholder, as in
+  `'\${name}'`, escapes the `$`, and the placeholder is left as it is; putting the
+  value there would let a quote in it end the string. Write `'\\${name}'` for a
+  backslash followed by the value.
 * Outside quotes, such as `WHERE post_id = ${id}` or `WHERE ${cond}`, the value is
   put in as it is, so that a column can hold a number or a part of the SQL (for
   example `owner = 'alice'` in `cond`). The value is then SQL: use this only for

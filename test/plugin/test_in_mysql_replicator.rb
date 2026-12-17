@@ -604,6 +604,13 @@ class MysqlReplicatorInputTest < Test::Unit::TestCase
                  clients.flat_map(&:queries).grep(/FROM item/))
   end
 
+  # Where a backslash is an escape, a backslash right before a placeholder in a string escapes the "$", and the
+  # placeholder is left as it is: the escaped value there, "\\' OR 1=1 -- ", would end the string after the backslash.
+  def test_placeholder_after_a_backslash_in_a_string_is_left_as_it_is
+    assert_equal(["SELECT * FROM item WHERE owner = '\\${name}'"],
+                 nested_queries_for("SELECT * FROM item WHERE owner = '\\${name}'", 'name' => "' OR 1=1 -- "))
+  end
+
   # With NO_BACKSLASH_ESCAPES, a value is escaped for the quote around it: libmysqlclient 8.0 raises ArgumentError in
   # escape, and MariaDB Connector/C doubles only the apostrophes, which stay doubled in a double-quoted string.
   data(libmysqlclient: ->(_) { raise ArgumentError, 'negative string size (or size too big)' },

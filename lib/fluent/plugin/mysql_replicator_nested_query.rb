@@ -26,6 +26,10 @@ module Fluent
       # the quote around the placeholder with NO_BACKSLASH_ESCAPES, where a backslash is a character. A placeholder
       # outside quotes is put in as it is, so that a column can hold a part of the SQL, such as a condition. Quotes in
       # a comment (/* */, "-- " or #) do not start a string, and the placeholders in a comment are put in as they are.
+      #
+      # Where a backslash is an escape, a backslash right before a placeholder in a string, as in '\${name}', escapes
+      # the "$", and the placeholder is left as it is. Putting in the escaped value there would let the backslash
+      # escape the backslash of the value, so that a quote in the value would end the string.
       def expand_nested_query(template, row, con)
         scanner = StringScanner.new(template)
         expanded = +''
