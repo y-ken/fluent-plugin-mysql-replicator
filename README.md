@@ -223,7 +223,7 @@ placeholder:
 
 * Do not use quoted placeholders when the `sql_mode` of the connection that runs
   the sub-query has `ANSI_QUOTES`. There `"..."` is an identifier: `"${name}"` is
-  not escaped for one, and an identifier with a backslash, such as `"c"`, is read
+  not escaped for one, and an identifier with a backslash, such as `"c\"`, is read
   as a string that does not end there, so even a `'${name}'` after it is not
   escaped.
 * Do not put a quote character in a versioned comment (`/*! ... */` or

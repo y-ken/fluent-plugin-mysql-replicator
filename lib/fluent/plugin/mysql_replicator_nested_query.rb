@@ -73,17 +73,21 @@ module Fluent
       # NO_BACKSLASH_ESCAPES. The escape of the connection tells: it puts a backslash before an apostrophe only without
       # it. With it, the escape of libmysqlclient 8.0 fails (mysql2 raises ArgumentError), and that of MariaDB
       # Connector/C doubles the apostrophe, which is not an escape in a double-quoted string, so it is not used then.
-      # The answer is kept for each connection, whose sql_mode is set by prepared_query when it is opened: mysql2 does
-      # not free the buffer of an escape that fails, so asking for every nested query would leak memory.
+      # The answer is kept on the connection for its session, told by the thread id, which changes when mysql2
+      # reconnects and the session starts again: mysql2 does not free the buffer of an escape that fails, so asking
+      # for every nested query would leak memory.
       def backslash_escapes?(con, known)
         return known unless known.nil?
-        answers = (@backslash_escapes_of_connections ||= ObjectSpace::WeakMap.new)
-        return answers[con] if answers.key?(con)
-        answers[con] = begin
+        session = con.respond_to?(:thread_id) ? con.thread_id : nil
+        kept = con.instance_variable_get(:@fluent_mysql_replicator_backslash_escapes)
+        return kept[1] if kept && kept[0] == session
+        answer = begin
           con.escape("'") == "\\'"
         rescue ArgumentError
           false
         end
+        con.instance_variable_set(:@fluent_mysql_replicator_backslash_escapes, [session, answer])
+        answer
       end
 
       # Whether a MySQL error is in the SQL or in the data, so that running the query again fails the same way:

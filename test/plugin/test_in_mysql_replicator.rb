@@ -632,6 +632,20 @@ class MysqlReplicatorInputTest < Test::Unit::TestCase
     assert_equal(["'"], escaped)
   end
 
+  # The connection is asked again once mysql2 has reconnected, as the session, and its sql_mode, starts again.
+  def test_connection_is_asked_again_in_a_new_session
+    con = Object.new
+    escaped = []
+    session = 1
+    con.define_singleton_method(:thread_id) { session }
+    con.define_singleton_method(:escape) {|value| escaped << value; value.gsub("'", "''") }
+    instance = create_driver.instance
+    instance.expand_nested_query(%q{SELECT * FROM item WHERE a = '${name}'}, {'name' => 'x'}, con)
+    session = 2
+    instance.expand_nested_query(%q{SELECT * FROM item WHERE a = '${name}'}, {'name' => 'x'}, con)
+    assert_equal(["'", "'"], escaped)
+  end
+
   # The values are escaped on the connection that runs the nested query, which has the session of prepared_query
   # (such as NO_BACKSLASH_ESCAPES in its sql_mode), and not on the connection of the main query.
   def test_values_are_escaped_on_the_connection_of_the_nested_query
