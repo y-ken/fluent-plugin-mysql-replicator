@@ -30,6 +30,18 @@ class MysqlReplicatorMultiInputTest < Test::Unit::TestCase
     assert_equal 'replicator_manager', d.instance.manager_database
   end
 
+  # The values in the SQL of hash_tables are escaped with backslashes, so the manager session drops
+  # NO_BACKSLASH_ESCAPES. With it, Mysql2::Client#escape raises (as seen with mysql2 0.5.7 built against
+  # libmysqlclient 8.0). An init_command is sent again on each reconnect.
+  def test_manager_session_drops_no_backslash_escapes
+    options = nil
+    Mysql2::Client.define_singleton_method(:new) {|opts| options = opts }
+    create_driver.instance.send(:get_manager_connection)
+    assert_equal "SET SESSION sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', SPACE(0))", options[:init_command]
+  ensure
+    Mysql2::Client.singleton_class.send(:remove_method, :new)
+  end
+
   # Returns the plugin instance with a fake manager database, whose queries are answered by the block.
   def instance_with_manager(conf=CONFIG, &responder)
     instance = create_driver(conf).instance
@@ -109,7 +121,7 @@ class MysqlReplicatorMultiInputTest < Test::Unit::TestCase
     assert_match(/VALUES \('#{Regexp.escape(name)}','#{Regexp.escape(pk)}','\h+'\)/, insert)
     assert_match(/WHERE setting_name = '#{Regexp.escape(name)}' AND setting_query_pk = '#{Regexp.escape(pk)}'\z/, update)
     assert_true(statements.grep(/SELECT/).all? {|sql| sql.include?("setting_name = '#{name}'") }, statements.inspect)
-    # Escaped on the manager connection, which follows its session (such as NO_BACKSLASH_ESCAPES).
+    # Escaped on the manager connection, which knows the character set of its session.
     assert_include(@polled_instance.instance_variable_get(:@manager_db).escaped, id)
   end
 

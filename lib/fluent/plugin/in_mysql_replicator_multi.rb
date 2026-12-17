@@ -307,7 +307,12 @@ module Fluent::Plugin
           :encoding => 'utf8',
           :reconnect => true,
           :stream => false,
-          :cache_rows => false
+          :cache_rows => false,
+          # escape_manager relies on backslash escapes. With NO_BACKSLASH_ESCAPES, Mysql2::Client#escape raises (as
+          # seen with mysql2 0.5.7 built against libmysqlclient 8.0), so the session drops it. The client library runs
+          # the init_command again each time it reconnects. SPACE(0) and not '', which is NULL with the
+          # EMPTY_STRING_IS_NULL of MariaDB and would clear the whole sql_mode.
+          :init_command => "SET SESSION sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', SPACE(0))"
         )
       rescue Mysql2::Error => e
         raise "mysql_replicator_multi: #{e}"
