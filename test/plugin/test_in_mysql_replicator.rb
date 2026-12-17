@@ -261,4 +261,26 @@ class MysqlReplicatorInputTest < Test::Unit::TestCase
     assert_equal([[['insert', 1], ['insert', 2]], [['update', 1]], [['insert', 3]]], polls)
     assert_equal(1, instance.log.out.logs.grep(/\[error\]: mysql_replicator: skipped the rest of this poll.*BufferOverflowError/).size)
   end
+
+  def test_nested_query_uses_both_columns
+    conf = %[
+      tag   input.mysql.${event}.${primary_key}
+      query SELECT tenant_id, id, items FROM parent
+    ]
+    template = 'SELECT name FROM item WHERE tenant_id = ${tenant_id} AND parent_id = ${id}'
+    instance, _, clients = polling_instance(conf) do |sql|
+      sql.include?('FROM parent') ? [{'tenant_id' => 3, 'id' => 7, 'items' => template}] : []
+    end
+    poll_once(instance)
+    assert_equal(['SELECT name FROM item WHERE tenant_id = 3 AND parent_id = 7'],
+                 clients.flat_map(&:queries).grep(/FROM item/))
+  end
+
+  def test_second_poll_emits_update_and_delete
+    first, second = poll_tables(SIMPLE_CONFIG,
+                                [{'id' => 1, 'name' => 'a'}, {'id' => 2, 'name' => 'b'}],
+                                [{'id' => 1, 'name' => 'a2'}])
+    assert_equal(['input.mysql.insert.id', 'input.mysql.insert.id'], first.map(&:first))
+    assert_equal([['input.mysql.update.id', {'id' => 1, 'name' => 'a2'}], ['input.mysql.delete.id', {'id' => 2}]], second)
+  end
 end
