@@ -116,6 +116,13 @@ class MysqlReplicatorMultiInputTest < Test::Unit::TestCase
     assert_match(/mysql_replicator_multi: skipped 2 rows without the primary key\. :setting_name=>users :primary_key=>id$/, skipped.first)
   end
 
+  # The primary key can come from a JSON expression. Its JSON null becomes nil only when the column is parsed.
+  def test_row_whose_primary_key_is_the_json_null_is_skipped
+    first, = run_polls(setting('json_columns' => 'id'), users('1', 'null', '3'))
+    assert_equal([1, 3], first.map {|_, record| record['id'] })
+    assert_equal(1, logs('error').grep(/skipped 1 rows without the primary key/).size)
+  end
+
   # With enable_retry 0, an error in the middle of the rows leaves the poll, and the rows skipped before it are
   # logged all the same.
   def test_rows_without_the_primary_key_are_logged_when_the_read_fails_after_them
