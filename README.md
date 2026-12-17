@@ -205,9 +205,7 @@ How a value is put into the sub-query depends on where its placeholder is:
   value instead. A quote or a backslash in the value does not end the string, and
   with `=` the value is matched as it is. With `LIKE`, `%`, `_` and `\` in the
   value keep their meaning in the pattern. Quote the placeholder of a string
-  column. With `ANSI_QUOTES` in the `sql_mode`, `"${name}"` is an identifier and
-  not a string, and a value in it is not escaped for an identifier: use
-  `'${name}'` there.
+  column.
   Without `NO_BACKSLASH_ESCAPES`, a backslash right before a placeholder, as in
   `'\${name}'`, escapes the `$`, and the placeholder is left as it is; putting the
   value there would let a quote in it end the string. Write `'\\${name}'` for a
@@ -217,6 +215,20 @@ How a value is put into the sub-query depends on where its placeholder is:
   example `owner = 'alice'` in `cond`). The value is then SQL: use this only for
   columns whose values you control. A placeholder in a comment (`/* */`, `-- ` or
   `#`) is put in as it is too, and a quote in a comment does not start a string.
+
+The template is written by you, and only the values of the rows are untrusted.
+The escaping relies on reading the quotes of the template as MySQL does, which it
+cannot do in two cases; keep to these limits in a template with a quoted
+placeholder:
+
+* Do not use quoted placeholders when the `sql_mode` of the connection that runs
+  the sub-query has `ANSI_QUOTES`. There `"..."` is an identifier: `"${name}"` is
+  not escaped for one, and an identifier with a backslash, such as `"c"`, is read
+  as a string that does not end there, so even a `'${name}'` after it is not
+  escaped.
+* Do not put a quote character in a versioned comment (`/*! ... */` or
+  `/*M! ... */`). Whether the server runs it or skips it depends on its version,
+  and the quote is read as SQL in `/*!` and as a comment in `/*M!`.
 
 Before 1.4.2, the values were put in as they were, even inside quotes. If a query
 escapes a value itself so that it can be quoted, such as
