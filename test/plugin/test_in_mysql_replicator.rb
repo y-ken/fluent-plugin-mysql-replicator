@@ -632,18 +632,18 @@ class MysqlReplicatorInputTest < Test::Unit::TestCase
     assert_equal(["'"], escaped)
   end
 
-  # The connection is asked again once mysql2 has reconnected, as the session, and its sql_mode, starts again.
+  # The connection is asked again once mysql2 has reconnected, as the session, and its sql_mode, starts again: here
+  # the first session has NO_BACKSLASH_ESCAPES, and the second one does not.
   def test_connection_is_asked_again_in_a_new_session
     con = Object.new
-    escaped = []
     session = 1
     con.define_singleton_method(:thread_id) { session }
-    con.define_singleton_method(:escape) {|value| escaped << value; value.gsub("'", "''") }
+    con.define_singleton_method(:escape) {|value| session == 1 ? value.gsub("'", "''") : Mysql2::Client.escape(value) }
     instance = create_driver.instance
-    instance.expand_nested_query(%q{SELECT * FROM item WHERE a = '${name}'}, {'name' => 'x'}, con)
+    template = %q{SELECT * FROM item WHERE a = '${name}'}
+    assert_equal(%q{SELECT * FROM item WHERE a = 'O''Brien'}, instance.expand_nested_query(template, {'name' => "O'Brien"}, con))
     session = 2
-    instance.expand_nested_query(%q{SELECT * FROM item WHERE a = '${name}'}, {'name' => 'x'}, con)
-    assert_equal(["'", "'"], escaped)
+    assert_equal(%q{SELECT * FROM item WHERE a = 'O\'Brien'}, instance.expand_nested_query(template, {'name' => "O'Brien"}, con))
   end
 
   # The values are escaped on the connection that runs the nested query, which has the session of prepared_query
