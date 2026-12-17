@@ -253,6 +253,18 @@ class MysqlReplicatorInputTest < Test::Unit::TestCase
     assert_match(/\[error\]: mysql_replicator: skipped 2 rows without the primary key\. :tag=>input\.mysql\.\$\{event\}\.\$\{primary_key\} :primary_key=>id$/, skipped.first)
   end
 
+  # The primary key can come from a JSON expression. Its JSON null becomes nil only when the column is parsed.
+  def test_row_whose_primary_key_is_the_json_null_is_skipped
+    conf = %[
+      tag          input.mysql.${event}.${primary_key}
+      query        SELECT JSON_EXTRACT(doc, '$.id') AS id, name FROM docs
+      json_columns id
+    ]
+    first, = poll_tables(conf, [{'id' => '1', 'name' => 'a'}, {'id' => 'null', 'name' => 'x'}, {'id' => '3', 'name' => 'c'}])
+    assert_equal([1, 3], first.map {|_, record| record['id'] })
+    assert_equal(1, @polled_instance.log.out.logs.grep(/skipped 1 rows without the primary key/).size)
+  end
+
   def test_nested_query_uses_both_columns
     conf = %[
       tag   input.mysql.${event}.${primary_key}

@@ -84,17 +84,20 @@ module Fluent::Plugin
       end
       rows, @con = query(@query, @con)
       rows.each do |row|
+        current_hash = Digest::SHA1.hexdigest(row.flatten.join)
+        # The id keeps the values from the database. Converted or parsed values could make two ids one, as Time#to_s
+        # drops the fraction of a second, and the JSON "abc" and a malformed abc both give abc.
         id = extract_id(row)
+        row.each {|k, v| row[k] = v.to_s if v.is_a?(Time) || v.is_a?(Date) || v.is_a?(BigDecimal)}
+        parse_json_columns!(row, @json_columns)
         # A row without its primary key cannot be tracked, so it is skipped. Stopping here instead would leave the
-        # rows after it out of current_ids, and they would be sent as deleted.
-        if id.any?(&:nil?)
+        # rows after it out of current_ids, and they would be sent as deleted. It is checked after the JSON columns are
+        # parsed, as a JSON null becomes nil only then.
+        if extract_id(row).any?(&:nil?)
           skipped_count += 1
           next
         end
         current_ids << id
-        current_hash = Digest::SHA1.hexdigest(row.flatten.join)
-        row.each {|k, v| row[k] = v.to_s if v.is_a?(Time) || v.is_a?(Date) || v.is_a?(BigDecimal)}
-        parse_json_columns!(row, @json_columns)
         row.select {|k, v| nested_query_value?(v) }.each do |k, v|
           row[k] = [] unless row[k].is_a?(Array)
           nest_rows, @prepared_con = query(expand_placeholders(v, row), @prepared_con)
