@@ -118,7 +118,7 @@ module Fluent::Plugin
               end
               current_id = row[primary_key]
               @mutex.synchronize { detect_insert_update(config, row) }
-              seen_ids << current_id
+              seen_ids << current_id if config['enable_delete'] == 1
               rows_count += 1
             end
           rescue Mysql2::Error => e

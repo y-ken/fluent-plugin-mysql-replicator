@@ -281,4 +281,21 @@ class MysqlReplicatorMultiInputTest < Test::Unit::TestCase
     assert_equal([], deletes(second))
     assert_equal([3], deletes(third))
   end
+
+  # Without enable_delete, the ids of a poll are not kept, as nothing reads them.
+  def test_ids_are_not_kept_without_enable_delete
+    seen_class = Fluent::Plugin::MysqlReplicatorMultiInput::SeenIds
+    created = []
+    original_new = seen_class.method(:new)
+    seen_class.define_singleton_method(:new) {|*args| original_new.call(*args).tap {|seen| created << seen } }
+    begin
+      first, = run_polls(setting('enable_delete' => 0), users(3, 2, 1))
+    ensure
+      seen_class.singleton_class.send(:remove_method, :new)
+    end
+    assert_equal([3, 2, 1], first.map {|_, record| record['id'] })
+    assert_equal([], logs('error'))
+    assert_not_empty(created)
+    assert_true(created.all?(&:empty?))
+  end
 end
