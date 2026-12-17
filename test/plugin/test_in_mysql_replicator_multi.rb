@@ -56,8 +56,6 @@ class MysqlReplicatorMultiInputTest < Test::Unit::TestCase
   def run_polls(config, *tables, origin: nil, hash_tables: FakeHashTables.new)
     instance, manager = instance_with_manager(CONFIG + "bulk_insert_count 1\n") {|sql| hash_tables.call(sql) }
     instance.instance_variable_set(:@manager_db, manager)
-    # Another connection to the manager database, such as one that reads the deletes, sees the same hash_tables.
-    instance.define_singleton_method(:get_manager_connection) { FakeMysqlClient.new {|sql| hash_tables.call(sql) } }
     instance.instance_variable_set(:@mutex, Mutex.new)
     instance.instance_variable_set(:@running, true)
     instance.instance_variable_set(:@hash_table_bulk_insert, [])
