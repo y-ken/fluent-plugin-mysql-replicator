@@ -200,11 +200,14 @@ How a value is put into the sub-query depends on where its placeholder is:
 * Inside a quoted string, such as `WHERE owner = '${name}'` or
   `WHERE title LIKE '%${name}%'`, the value is escaped for that string with the
   escape of the connection that runs the sub-query (`mysql_real_escape_string`,
-  which follows its character set and the `NO_BACKSLASH_ESCAPES` of its
-  `sql_mode`). A quote or a backslash in the value does not end the string, and
+  which follows its character set). When the `sql_mode` of that connection has
+  `NO_BACKSLASH_ESCAPES`, the quote around the placeholder is doubled in the
+  value instead. A quote or a backslash in the value does not end the string, and
   with `=` the value is matched as it is. With `LIKE`, `%`, `_` and `\` in the
   value keep their meaning in the pattern. Quote the placeholder of a string
-  column.
+  column. With `ANSI_QUOTES` in the `sql_mode`, `"${name}"` is an identifier and
+  not a string, and a value in it is not escaped for an identifier: use
+  `'${name}'` there.
 * Outside quotes, such as `WHERE post_id = ${id}` or `WHERE ${cond}`, the value is
   put in as it is, so that a column can hold a number or a part of the SQL (for
   example `owner = 'alice'` in `cond`). The value is then SQL: use this only for

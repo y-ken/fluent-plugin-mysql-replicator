@@ -20,11 +20,12 @@ module Fluent
 
       # Replaces each ${column} in a nested query with the value of that column in the row.
       #
-      # A placeholder inside a quoted string, such as '${name}' or '%${name}%', is escaped for that string with the
-      # escape of the connection that runs the query (mysql_real_escape_string, which follows its character set and
-      # NO_BACKSLASH_ESCAPES), so that a quote in the value does not end the string. A placeholder outside quotes is
-      # put in as it is, so that a column can hold a part of the SQL, such as a condition. Quotes in a comment
-      # (/* */, "-- " or #) do not start a string, and the placeholders in a comment are put in as they are.
+      # A placeholder inside a quoted string, such as '${name}' or '%${name}%', is escaped for that string, so that a
+      # quote in the value does not end the string: with the escape of the connection that runs the query
+      # (mysql_real_escape_string, which follows its character set) where a backslash is an escape, and by doubling
+      # the quote around the placeholder with NO_BACKSLASH_ESCAPES, where a backslash is a character. A placeholder
+      # outside quotes is put in as it is, so that a column can hold a part of the SQL, such as a condition. Quotes in
+      # a comment (/* */, "-- " or #) do not start a string, and the placeholders in a comment are put in as they are.
       def expand_nested_query(template, row, con)
         scanner = StringScanner.new(template)
         expanded = +''
@@ -33,7 +34,12 @@ module Fluent
         until scanner.eos?
           if scanner.scan(PLACEHOLDER)
             value = row[scanner[1]].to_s
-            expanded << (quote == "'" || quote == '"' ? con.escape(value) : value)
+            if quote == "'" || quote == '"'
+              backslash_escapes = backslash_escapes?(con, backslash_escapes)
+              expanded << (backslash_escapes ? con.escape(value) : value.gsub(quote, quote * 2))
+            else
+              expanded << value
+            end
           elsif quote.nil? && scanner.scan(COMMENT)
             expanded << scanner.matched.gsub(PLACEHOLDER) { row[$1].to_s }
           elsif (quote == "'" || quote == '"') && scanner.check(/\\./m) &&
@@ -58,9 +64,20 @@ module Fluent
       COMMENT = %r{/\*(?![!+]).*?(?:\*/|\z)|--(?=[ \t\r\n]|\z)[^\n]*|\#[^\n]*}m
 
       # Whether a backslash in a string is an escape in the session of the connection, which it is not with
-      # NO_BACKSLASH_ESCAPES. The escape of the connection tells: it doubles a backslash only without it.
+      # NO_BACKSLASH_ESCAPES. The escape of the connection tells: it puts a backslash before an apostrophe only without
+      # it. With it, the escape of libmysqlclient 8.0 fails (mysql2 raises ArgumentError), and that of MariaDB
+      # Connector/C doubles the apostrophe, which is not an escape in a double-quoted string, so it is not used then.
+      # The answer is kept for each connection, whose sql_mode is set by prepared_query when it is opened: mysql2 does
+      # not free the buffer of an escape that fails, so asking for every nested query would leak memory.
       def backslash_escapes?(con, known)
-        known.nil? ? con.escape('\\') != '\\' : known
+        return known unless known.nil?
+        answers = (@backslash_escapes_of_connections ||= ObjectSpace::WeakMap.new)
+        return answers[con] if answers.key?(con)
+        answers[con] = begin
+          con.escape("'") == "\\'"
+        rescue ArgumentError
+          false
+        end
       end
 
       # Whether a MySQL error is in the SQL or in the data, so that running the query again fails the same way:

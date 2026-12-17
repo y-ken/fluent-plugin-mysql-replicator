@@ -604,6 +604,24 @@ class MysqlReplicatorInputTest < Test::Unit::TestCase
                  clients.flat_map(&:queries).grep(/FROM item/))
   end
 
+  # With NO_BACKSLASH_ESCAPES, a value is escaped for the quote around it: libmysqlclient 8.0 raises ArgumentError in
+  # escape, and MariaDB Connector/C doubles only the apostrophes, which stay doubled in a double-quoted string.
+  data(libmysqlclient: ->(_) { raise ArgumentError, 'negative string size (or size too big)' },
+       mariadb_connector_c: ->(value) { value.gsub("'", "''") })
+  # The connection is asked once, as mysql2 leaks the buffer of an escape that fails.
+  def test_quoted_placeholder_with_no_backslash_escapes(escape)
+    con = Object.new
+    escaped = []
+    con.define_singleton_method(:escape) {|value| escaped << value; escape.call(value) }
+    template = %q{SELECT * FROM item WHERE a = '${name}' AND b = "${name}" AND c = "${q}" AND d = '${q}'}
+    instance = create_driver.instance
+    2.times do
+      assert_equal(%q{SELECT * FROM item WHERE a = 'O''Brien' AND b = "O'Brien" AND c = "x""y" AND d = 'x"y'},
+                   instance.expand_nested_query(template, {'name' => "O'Brien", 'q' => 'x"y'}, con))
+    end
+    assert_equal(["'"], escaped)
+  end
+
   # The values are escaped on the connection that runs the nested query, which has the session of prepared_query
   # (such as NO_BACKSLASH_ESCAPES in its sql_mode), and not on the connection of the main query.
   def test_values_are_escaped_on_the_connection_of_the_nested_query
@@ -617,7 +635,7 @@ class MysqlReplicatorInputTest < Test::Unit::TestCase
     end
     poll_once(instance)
     nested = clients.find {|c| c.queries.any? {|q| q.include?('FROM item') } }
-    assert_equal(["O'Brien"], nested.escaped)
+    assert_equal(["'"], nested.escaped)
     assert_true(nested.queries.first.start_with?('SET SESSION sql_mode'))
     assert_equal([], (clients - [nested]).flat_map(&:escaped))
   end
