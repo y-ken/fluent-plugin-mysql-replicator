@@ -226,9 +226,10 @@ placeholder:
   not escaped for one, and an identifier with a backslash, such as `"c\"`, is read
   as a string that does not end there, so even a `'${name}'` after it is not
   escaped.
-* Do not put a quote character in a versioned comment (`/*! ... */` or
-  `/*M! ... */`). Whether the server runs it or skips it depends on its version,
-  and the quote is read as SQL in `/*!` and as a comment in `/*M!`.
+* Do not put a quote character in a versioned comment or a hint (`/*! ... */`,
+  `/*M! ... */` or `/*+ ... */`). Whether the server runs it or skips it depends
+  on its version or on where it is, and the quote is read as SQL in `/*!` and
+  `/*+` and as a comment in `/*M!`.
 
 Before 1.4.2, the values were put in as they were, even inside quotes. If a query
 escapes a value itself so that it can be quoted, such as
