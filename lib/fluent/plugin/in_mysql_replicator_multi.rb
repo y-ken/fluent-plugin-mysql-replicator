@@ -102,14 +102,14 @@ module Fluent::Plugin
             end
             db = get_origin_connection(config)
             db.query(config['query']).each do |row|
+              row.each {|k, v| row[k] = v.to_s if v.is_a?(Time) || v.is_a?(Date) || v.is_a?(BigDecimal)}
+              parse_json_columns!(row, json_columns)
               # A row without its primary key cannot be tracked, so it is skipped. previous_id stays at the row
               # before it, so a row deleted next to it is still detected.
               if row[primary_key].nil?
                 skipped_count += 1
                 next
               end
-              row.each {|k, v| row[k] = v.to_s if v.is_a?(Time) || v.is_a?(Date) || v.is_a?(BigDecimal)}
-              parse_json_columns!(row, json_columns)
               row.select {|k, v| v.to_s.strip.match(/^SELECT[^\$]+\$\{[^\}]+\}/i) }.each do |k, v|
                 row[k] = [] unless row[k].is_a?(Array)
                 nest_db.query(v.gsub(/\$\{([^\}]+)\}/) {|matched| row[$1].to_s}).each do |nest_row|
