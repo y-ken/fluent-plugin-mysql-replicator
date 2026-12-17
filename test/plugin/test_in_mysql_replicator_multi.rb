@@ -107,13 +107,14 @@ class MysqlReplicatorMultiInputTest < Test::Unit::TestCase
     assert_equal([['replicator.users.delete.id', {'id' => 2}]], second)
   end
 
-  # One line for each poll, not for each row, as a LEFT JOIN can give many such rows on every poll.
+  # One line for each poll that has such rows, not for each row, as a LEFT JOIN can give many such rows on every poll.
   def test_rows_without_the_primary_key_are_logged_once_for_each_poll
     table = [{'id' => nil, 'name' => 'x'}] + users(1) + [{'id' => nil, 'name' => 'y'}]
-    run_polls(setting, table, table)
+    run_polls(setting, table, table, users(1))
     skipped = logs('error').grep(/skipped/)
     assert_equal(2, skipped.size)
-    assert_match(/mysql_replicator_multi: skipped 2 rows without the primary key\. :setting_name=>users :primary_key=>id$/, skipped.first)
+    skipped.each {|line| assert_match(/mysql_replicator_multi: skipped 2 rows without the primary key\. :setting_name=>users :primary_key=>id$/, line) }
+    assert_equal([1, 1, 1], logs('info').grep(/execution finished/).map {|line| line[/:rows_count=>(\d+)/, 1].to_i })
   end
 
   # The primary key can come from a JSON expression. Its JSON null becomes nil only when the column is parsed.
