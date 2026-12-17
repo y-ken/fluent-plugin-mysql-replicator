@@ -109,8 +109,7 @@ class MysqlReplicatorMultiInputTest < Test::Unit::TestCase
   # string and add a row for another setting.
   def test_values_in_the_sql_of_hash_tables_are_escaped
     statements = []
-    hash_tables = Object.new
-    hash_tables.define_singleton_method(:call) do |sql|
+    hash_tables = lambda do |sql|
       statements << sql
       sql.include?('SELECT') && statements.any? {|q| q.start_with?('INSERT') } ? [{'setting_query_hash' => 'old'}] : []
     end
@@ -123,13 +122,13 @@ class MysqlReplicatorMultiInputTest < Test::Unit::TestCase
     assert_true(statements.grep(/SELECT/).all? {|sql| sql.include?("setting_name = '#{name}'") }, statements.inspect)
     # Escaped on the manager connection, which knows the character set of its session.
     assert_include(@polled_instance.instance_variable_get(:@manager_db).escaped, id)
+    assert_empty(logs('error'))
   end
 
   # The name of a setting is escaped in the SQL that finds and removes the deleted rows, too.
   def test_name_in_the_sql_of_deletes_is_escaped
     statements = []
-    hash_tables = Object.new
-    hash_tables.define_singleton_method(:call) do |sql|
+    hash_tables = lambda do |sql|
       statements << sql
       sql.include?('setting_query_pk <') ? [{'setting_query_pk' => 2}] : []
     end
@@ -138,5 +137,6 @@ class MysqlReplicatorMultiInputTest < Test::Unit::TestCase
     assert_equal [2], deletes(events)
     assert_match(/WHERE setting_name = '#{name}'\s+AND setting_query_pk > 1 AND setting_query_pk < 3\z/, statements.grep(/setting_query_pk </).first.to_s)
     assert_match(/\ADELETE FROM hash_tables WHERE setting_name = '#{name}' AND setting_query_pk IN\(2\)\z/, statements.grep(/\ADELETE/).first.to_s)
+    assert_empty(logs('error'))
   end
 end
