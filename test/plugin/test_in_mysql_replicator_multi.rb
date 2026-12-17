@@ -134,4 +134,23 @@ class MysqlReplicatorMultiInputTest < Test::Unit::TestCase
     assert_equal(1, logs('error').grep(/skipped 1 rows without the primary key/).size)
     assert_equal(1, logs('error').grep(/Lost connection/).size)
   end
+
+  # With enable_retry 1, the last id of a poll that fails in the middle is not compared with the next poll.
+  def test_poll_after_a_failed_poll_does_not_delete_the_rows_after_the_failure
+    null = [{'id' => nil, 'name' => 'x'}]
+    failing = Enumerator.new do |rows|
+      (null + users(1)).each {|row| rows << row }
+      raise Mysql2::Error, 'Lost connection to MySQL server during query'
+    end
+    _, _, third = run_polls(setting('enable_retry' => 1), null + users(1, 2, 3), failing, null + users(1, 2, 3))
+    assert_equal([], third)
+  end
+
+  # A poll that fails before it finishes a row with an id keeps previous_id, so the deletes after the last row of the
+  # poll before it are still found.
+  def test_poll_that_fails_before_any_row_keeps_previous_id
+    failing = Enumerator.new {|_| raise Mysql2::Error, 'Lost connection to MySQL server during query' }
+    *, last = run_polls(setting('enable_retry' => 1), users(1, 2, 3), users(1, 2), failing, users(1, 2))
+    assert_equal([3], deletes(last))
+  end
 end

@@ -124,6 +124,7 @@ module Fluent::Plugin
             end
           rescue Mysql2::Error => e
             raise e unless config['enable_retry'] == 1
+            previous_id = nil if rows_count > 0
 
             @mutex.synchronize {
               log.error "mysql_replicator_multi: failed due to an error caused by the database. :setting_name=>#{config['name']}"
