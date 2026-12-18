@@ -222,6 +222,79 @@ class MysqlReplicatorInputTest < Test::Unit::TestCase
     assert_equal(['SELECT name FROM item WHERE parent_id = 7'], clients.flat_map(&:queries).grep(/\ASELECT name/))
   end
 
+  # A LEFT JOIN, for example, can give a row whose primary key is NULL. The rows after it are still in the table.
+  def test_row_with_null_primary_key_does_not_make_the_rows_after_it_deleted
+    rows = [{'id' => 1, 'name' => 'a'}, {'id' => 2, 'name' => 'b'}, {'id' => 3, 'name' => 'c'}]
+    _, second = poll_tables(SIMPLE_CONFIG, rows, [rows[0], {'id' => nil, 'name' => 'x'}, rows[1], rows[2]])
+    assert_equal([], second)
+  end
+
+  def test_rows_after_a_null_primary_key_are_emitted
+    rows = [{'id' => nil, 'name' => 'x'}, {'id' => 1, 'name' => 'a'}]
+    first, = poll_tables(SIMPLE_CONFIG, rows)
+    assert_equal([['input.mysql.insert.id', {'id' => 1, 'name' => 'a'}]], first)
+  end
+
+  # A result whose rows all lack the primary key is not an empty result, which deletes nothing. The rows of the
+  # previous poll are deleted, for example when a LEFT JOIN finds none of them any more, and only once.
+  def test_rows_of_the_previous_poll_are_deleted_when_every_row_lacks_the_primary_key
+    no_key = [{'id' => nil, 'name' => 'a'}]
+    _, second, third = poll_tables(SIMPLE_CONFIG, [{'id' => 1, 'name' => 'a'}], no_key, no_key)
+    assert_equal([['input.mysql.delete.id', {'id' => 1}]], second)
+    assert_equal([], third)
+  end
+
+  # One line for each poll, not for each row, as a LEFT JOIN can give many such rows on every poll.
+  def test_rows_without_the_primary_key_are_logged_once_for_each_poll
+    rows = [{'id' => nil, 'name' => 'x'}, {'id' => 1, 'name' => 'a'}, {'id' => nil, 'name' => 'y'}]
+    poll_tables(SIMPLE_CONFIG, rows, rows)
+    skipped = @polled_instance.log.out.logs.grep(/skipped/)
+    assert_equal(2, skipped.size)
+    assert_match(/\[error\]: mysql_replicator: skipped 2 rows without the primary key\. :tag=>input\.mysql\.\$\{event\}\.\$\{primary_key\} :primary_key=>id$/, skipped.first)
+  end
+
+  # The primary key can come from a JSON expression. Its JSON null becomes nil only when the column is parsed.
+  def test_row_whose_primary_key_is_the_json_null_is_skipped
+    conf = %[
+      tag          input.mysql.${event}.${primary_key}
+      query        SELECT JSON_EXTRACT(doc, '$.id') AS id, name FROM docs
+      json_columns id
+    ]
+    first, = poll_tables(conf, [{'id' => '1', 'name' => 'a'}, {'id' => 'null', 'name' => 'x'}, {'id' => '3', 'name' => 'c'}])
+    assert_equal([1, 3], first.map {|_, record| record['id'] })
+    assert_equal(1, @polled_instance.log.out.logs.grep(/skipped 1 rows without the primary key/).size)
+  end
+
+  def test_skipped_rows_with_binary_data_do_not_stop_the_poll
+    skipped = [
+      {'id' => nil, 'name' => 'x', 'token' => nil},
+      {'id' => nil, 'name' => '猫', 'token' => "\xFF".b}
+    ]
+    _, second, third = poll_tables(SIMPLE_CONFIG, [{'id' => 11}], skipped, [{'id' => 12}])
+    assert_equal([['input.mysql.delete.id', {'id' => 11}]], second)
+    assert_equal([['input.mysql.insert.id', {'id' => 12}]], third)
+  end
+
+  # The id keeps the values from the database. Time#to_s drops the fraction of a second, so two rows whose keys differ
+  # only in it would become one row.
+  def test_time_primary_keys_that_differ_in_a_fraction_of_a_second_stay_two_rows
+    conf = %[
+      tag         input.mysql.${event}.${primary_key}
+      query       SELECT created_at, name FROM t
+      primary_key created_at
+    ]
+    t = Time.utc(2026, 1, 1)
+    rows = [{'created_at' => t + 0.25, 'name' => 'a'}, {'created_at' => t + 0.5, 'name' => 'b'}]
+    first, second = poll_tables(conf, rows, rows)
+    assert_equal(['input.mysql.insert.created_at'] * 2, first.map(&:first))
+    assert_equal([], second)
+  end
+
+  def test_empty_result_deletes_nothing
+    _, second = poll_tables(SIMPLE_CONFIG, [{'id' => 1, 'name' => 'a'}], [])
+    assert_equal([], second)
+  end
+
   def test_nested_query_uses_both_columns
     conf = %[
       tag   input.mysql.${event}.${primary_key}

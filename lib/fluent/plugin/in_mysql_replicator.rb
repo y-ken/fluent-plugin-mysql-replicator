@@ -73,6 +73,7 @@ module Fluent::Plugin
     # Runs the query once, and emits the inserted, updated and deleted rows since the previous run.
     def poll_once
       rows_count = 0
+      skipped_count = 0
       start_time = Time.now
       previous_ids = @ids
       current_ids = Array.new
@@ -83,11 +84,21 @@ module Fluent::Plugin
       end
       rows, @con = query(@query, @con)
       rows.each do |row|
+        hash_input = row.flatten
+        # The id keeps the values from the database. Converted or parsed values could make two ids one, as Time#to_s
+        # drops the fraction of a second, and the JSON "abc" and a malformed abc both give abc.
         id = extract_id(row)
-        current_ids << id
-        current_hash = Digest::SHA1.hexdigest(row.flatten.join)
         row.each {|k, v| row[k] = v.to_s if v.is_a?(Time) || v.is_a?(Date) || v.is_a?(BigDecimal)}
         parse_json_columns!(row, @json_columns)
+        # A row without its primary key cannot be tracked, so it is skipped. Stopping here instead would leave the
+        # rows after it out of current_ids, and they would be sent as deleted. It is checked after the JSON columns are
+        # parsed, as a JSON null becomes nil only then.
+        if extract_id(row).any?(&:nil?)
+          skipped_count += 1
+          next
+        end
+        current_hash = Digest::SHA1.hexdigest(hash_input.join)
+        current_ids << id
         row.select {|k, v| nested_query_value?(v) }.each do |k, v|
           row[k] = [] unless row[k].is_a?(Array)
           nest_rows, @prepared_con = query(expand_placeholders(v, row), @prepared_con)
@@ -96,10 +107,6 @@ module Fluent::Plugin
             row[k] << nest_row
           end
           @prepared_con.close
-        end
-        if id.any?(&:nil?)
-          log.error "mysql_replicator: missing primary_key. :tag=>#{tag} :primary_key=>#{@primary_key.join(',')} :id=>#{id}"
-          break
         end
         if !@table_hash.include?(id)
           tag = format_tag(@tag, {:event => :insert})
@@ -112,9 +119,14 @@ module Fluent::Plugin
         rows_count += 1
       end
       @con.close
+      if skipped_count > 0
+        log.error "mysql_replicator: skipped #{skipped_count} rows without the primary key. :tag=>#{tag} :primary_key=>#{@primary_key.join(',')}"
+      end
       @ids = current_ids
       if @enable_delete
-        deleted_ids = detect_deleted_ids(previous_ids, current_ids)
+        # A result whose rows were all skipped is not an empty result, which deletes nothing: none of the rows of the
+        # previous poll is in it, so they are all deleted.
+        deleted_ids = current_ids.empty? && skipped_count > 0 ? previous_ids : detect_deleted_ids(previous_ids, current_ids)
         if deleted_ids.count > 0
           hash_delete_by_list(@table_hash, deleted_ids)
           deleted_ids.each do |id|
