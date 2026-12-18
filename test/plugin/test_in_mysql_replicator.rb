@@ -240,6 +240,15 @@ class MysqlReplicatorInputTest < Test::Unit::TestCase
     assert_equal(1, @polled_instance.log.out.logs.grep(/\[error\]: mysql_replicator: skipped the rest of this poll, as it failed\..*error_class=Mysql2::Error/).size)
   end
 
+  def test_poll_that_fails_after_skipping_a_row_logs_the_skipped_rows_once
+    failing = Enumerator.new do |y|
+      y << {'id' => nil, 'name' => 'x'}
+      raise Mysql2::Error, 'Lost connection to server during query'
+    end
+    poll_tables(SIMPLE_CONFIG, failing)
+    assert_equal(1, @polled_instance.log.out.logs.grep(/\[error\]: mysql_replicator: skipped 1 rows without the primary key\./).size)
+  end
+
   # When the buffer of the output is full, the emit fails and the poll stops there. The row that could not be emitted
   # is sent by the next poll, and the rows after it are not taken as deleted.
   def test_poll_goes_on_after_the_buffer_of_the_output_is_full

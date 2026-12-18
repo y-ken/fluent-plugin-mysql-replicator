@@ -121,9 +121,6 @@ module Fluent::Plugin
         rows_count += 1
       end
       @con.close
-      if skipped_count > 0
-        log.error "mysql_replicator: skipped #{skipped_count} rows without the primary key. :tag=>#{tag} :primary_key=>#{@primary_key.join(',')}"
-      end
       # An empty result does not delete every row (see detect_deleted_ids). Keep the previous ids as the baseline, so
       # that the rows that do not come back are deleted when the query returns rows again. This depends on the result,
       # not on the ids: a result with rows replaces the baseline, even if none of its rows gave an id.
@@ -154,6 +151,11 @@ module Fluent::Plugin
       end
       log.error "mysql_replicator: skipped the rest of this poll, as it failed. The next poll runs after the interval. :tag=>#{@tag} error_class=#{e.class} error=#{e.message}"
       log.error_backtrace e.backtrace
+    ensure
+      # In ensure, so that a poll that fails also logs the rows that it skipped before the failure.
+      if skipped_count > 0
+        log.error "mysql_replicator: skipped #{skipped_count} rows without the primary key. :tag=>#{tag} :primary_key=>#{@primary_key.join(',')}"
+      end
     end
 
     # Replaces each ${column} in a nested query with the value of that column in the row.
