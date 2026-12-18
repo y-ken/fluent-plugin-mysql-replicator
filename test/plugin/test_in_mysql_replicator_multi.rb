@@ -1,5 +1,6 @@
 require 'helper'
 require 'fluent/test/driver/input'
+require 'fake_mysql_client'
 
 class MysqlReplicatorMultiInputTest < Test::Unit::TestCase
   def setup
