@@ -347,10 +347,13 @@ module Fluent::Plugin
 
     # Runs a nested query on nest_db and reads its rows. With prepared_query, nest_db does not connect again, so a lost
     # connection, also while the rows are read, raises PreparedSessionLost; connecting again would run the rest of the
-    # poll without the session.
+    # poll without the session. Freeing the result reads out the rest of its rows, so it is done before ping: rows left
+    # unread would make ping false on a live connection too, and another error would be taken as a lost session.
     def nest_query(nest_db, config, query)
-      nest_db.query(query).to_a
+      result = nest_db.query(query)
+      result.to_a
     rescue Mysql2::Error => e
+      result.free if result
       raise if config['prepared_query'].to_s.strip.empty? || nest_db.ping
       raise PreparedSessionLost.new(e)
     end
