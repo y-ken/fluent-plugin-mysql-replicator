@@ -105,6 +105,51 @@ class MysqlReplicatorMultiInputTest < Test::Unit::TestCase
     events.select {|tag, _| tag.include?('.delete.') }.map {|_, record| record['id'] }
   end
 
+  # The hash of a new row waits in the buffer (bulk_insert_count, 50 by default) before it is written to hash_tables.
+  # The polls before that compare the row with the buffer, so that it is sent once, and a change is sent as an update.
+  def test_new_row_is_sent_once_while_its_hash_waits_in_the_buffer
+    hash_tables = FakeHashTables.new
+    instance, manager = instance_with_manager {|sql| hash_tables.call(sql) }
+    instance.instance_variable_set(:@manager_db, manager)
+    instance.instance_variable_set(:@hash_table_bulk_insert, [])
+    events = []
+    instance.define_singleton_method(:emit_record) {|tag, record| events << [tag[/insert|update/], record['id'], record['name']] }
+    changed = {'id' => 1, 'name' => 'changed'}
+    polls = [users(1), users(1), [changed], [changed]]
+    polls.each {|rows| rows.each {|row| instance.send(:detect_insert_update, setting, row.dup) } }
+    assert_equal([['insert', 1, 'user1'], ['update', 1, 'changed']], events)
+    assert_empty(hash_tables.rows)
+    instance.send(:flush_hash_table)
+    assert_equal({['users', 1] => Digest::SHA1.hexdigest(changed.flatten.join)}, hash_tables.rows)
+    # Once the buffer is written, the row is compared with hash_tables again.
+    stored_hash_reads = -> { manager.queries.count {|q| q.start_with?('SELECT SQL_NO_CACHE setting_query_hash') } }
+    reads_before = stored_hash_reads.call
+    instance.send(:detect_insert_update, setting, changed.dup)
+    assert_equal(reads_before + 1, stored_hash_reads.call)
+    assert_equal(2, events.size)
+  end
+
+  # With enable_loose_delete 1, a row whose hash waits in the buffer can be sent as deleted. When it comes back before
+  # the buffer is written, it is sent as an insert again.
+  def test_deleted_row_that_comes_back_while_its_hash_waits_in_the_buffer_is_sent_again
+    hash_tables = FakeHashTables.new
+    instance, manager = instance_with_manager {|sql| hash_tables.call(sql) }
+    instance.instance_variable_set(:@manager_db, manager)
+    instance.instance_variable_set(:@hash_table_bulk_insert, [])
+    events = []
+    instance.define_singleton_method(:emit_record) {|tag, record| events << [tag[/insert|update|delete/], record['id']] }
+    config = setting('enable_loose_delete' => 1)
+    previous_id = nil
+    [users(4, 5, 6), users(4, 6), users(4, 5, 6)].each do |rows|
+      rows.each do |row|
+        instance.send(:detect_insert_update, config, row.dup)
+        instance.send(:detect_delete, config, row['id'], previous_id)
+        previous_id = row['id']
+      end
+    end
+    assert_equal([['insert', 4], ['insert', 5], ['insert', 6], ['delete', 5], ['insert', 5]], events)
+  end
+
   # A quote in the name of a setting or in a primary key is escaped in the SQL of hash_tables, so that it cannot end the
   # string and add a row for another setting.
   def test_values_in_the_sql_of_hash_tables_are_escaped
