@@ -356,10 +356,11 @@ module Fluent::Plugin
     end
 
     # The results of a statement, such as a SELECT that sets a user variable or a CALL of a procedure that returns rows,
-    # are read out: the connection streams its results, and one left unread makes the next query on it fail.
+    # are read out: the connection streams its results, and one left unread makes the next query on it fail. Their values
+    # are thrown away, so they are not converted, which fails for a value such as an invalid DATE.
     def run_prepared_query(db, prepared_query)
       prepared_query.split(/;/).map(&:strip).reject(&:empty?).each do |query|
-        result = db.query(query)
+        result = db.query(query, cast: false)
         result.each {} if result
         while db.next_result
           more = db.store_result

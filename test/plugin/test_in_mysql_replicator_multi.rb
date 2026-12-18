@@ -139,6 +139,20 @@ class MysqlReplicatorMultiInputTest < Test::Unit::TestCase
     assert_match(/\[error\]: mysql_replicator_multi: lost the connection of prepared_query; skipped the rest of this poll\. :setting_name=>users :errno=>2013 :sql_state=>HY000$/, logs.first)
   end
 
+  # The values of the rows of prepared_query are not cast: one that cannot be, such as an invalid DATE, made
+  # prepared_query fail on every poll.
+  def test_prepared_query_does_not_convert_its_rows
+    instance = create_driver.instance
+    client = FakeMysqlClient.new {|_sql| [{'d' => '2020-02-30'}] }
+    # A client casts the values of a DATE column as its rows are read, unless the query has cast: false.
+    client.define_singleton_method(:query) do |sql, options = {}|
+      result = super(sql, options)
+      options[:cast] == false ? result : result.lazy.map {|row| row.transform_values {|v| Date.parse(v) } }
+    end
+    instance.run_prepared_query(client, 'SELECT d FROM cfg')
+    assert_true(client.ping)
+  end
+
   # The connection of prepared_query is opened with reconnect off.
   def test_get_origin_connection_passes_reconnect
     instance = create_driver.instance
