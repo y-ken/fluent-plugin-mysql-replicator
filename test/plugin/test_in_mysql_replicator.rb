@@ -265,6 +265,16 @@ class MysqlReplicatorInputTest < Test::Unit::TestCase
     assert_equal(1, @polled_instance.log.out.logs.grep(/skipped 1 rows without the primary key/).size)
   end
 
+  def test_skipped_rows_with_binary_data_do_not_stop_the_poll
+    skipped = [
+      {'id' => nil, 'name' => 'x', 'token' => nil},
+      {'id' => nil, 'name' => '猫', 'token' => "\xFF".b}
+    ]
+    _, second, third = poll_tables(SIMPLE_CONFIG, [{'id' => 11}], skipped, [{'id' => 12}])
+    assert_equal([['input.mysql.delete.id', {'id' => 11}]], second)
+    assert_equal([['input.mysql.insert.id', {'id' => 12}]], third)
+  end
+
   def test_nested_query_uses_both_columns
     conf = %[
       tag   input.mysql.${event}.${primary_key}

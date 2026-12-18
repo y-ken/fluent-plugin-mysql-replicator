@@ -84,7 +84,7 @@ module Fluent::Plugin
       end
       rows, @con = query(@query, @con)
       rows.each do |row|
-        current_hash = Digest::SHA1.hexdigest(row.flatten.join)
+        hash_input = row.flatten
         # The id keeps the values from the database. Converted or parsed values could make two ids one, as Time#to_s
         # drops the fraction of a second, and the JSON "abc" and a malformed abc both give abc.
         id = extract_id(row)
@@ -97,6 +97,7 @@ module Fluent::Plugin
           skipped_count += 1
           next
         end
+        current_hash = Digest::SHA1.hexdigest(hash_input.join)
         current_ids << id
         row.select {|k, v| nested_query_value?(v) }.each do |k, v|
           row[k] = [] unless row[k].is_a?(Array)
