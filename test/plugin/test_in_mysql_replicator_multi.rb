@@ -140,6 +140,96 @@ class MysqlReplicatorMultiInputTest < Test::Unit::TestCase
     assert_match(/\[error\]: mysql_replicator_multi: lost the connection of prepared_query; skipped the rest of this poll\. :setting_name=>users :errno=>2013 :sql_state=>HY000$/, logs.first)
   end
 
+  # Runs poll(config) with prepared_query for the given number of polls. The server closes the connection of
+  # prepared_query while it is idle, after the query for which close_after.call(poll, sql) is true. In a poll for which
+  # fail_reopened.call(poll) is true, opening it again fails as given by failure: :prepared_query (prepared_query fails
+  # on the new connection) or :connect (the new connection cannot be opened). Returns the ids sent by each poll, the
+  # [current_id, previous_id] compared, the connections of prepared_query as [client, poll], and the seconds slept.
+  def run_polls_closing_idle_session(polls_count, close_after:, fail_reopened: ->(_poll) { false },
+                                     failure: :prepared_query, enable_retry: 1)
+    instance = create_driver.instance
+    config = {
+      'name' => 'users', 'query' => 'SELECT id, items FROM users', 'prepared_query' => 'SET @a = 1',
+      'primary_key' => 'id', 'interval' => 60, 'retry_interval' => 30, 'json_columns' => nil,
+      'enable_delete' => 1, 'enable_loose_insert' => 1, 'enable_loose_delete' => 0, 'enable_retry' => enable_retry,
+    }
+    instance.instance_variable_set(:@mutex, Mutex.new)
+    instance.instance_variable_set(:@running, true)
+    polls = [[]]
+    compared = []
+    sessions = []
+    slept = []
+    test = self
+    instance.define_singleton_method(:emit_record) {|tag, record| polls.last << record['id'] }
+    instance.define_singleton_method(:update_hashtable) {|_opts| }
+    instance.define_singleton_method(:detect_delete) {|_config, current_id, previous_id| compared << [current_id, previous_id] }
+    instance.define_singleton_method(:get_origin_connection) do |config, reconnect = true|
+      poll = polls.size
+      reopened = !reconnect && sessions.any? {|_, p| p == poll }
+      if reopened && fail_reopened.call(poll) && failure == :connect
+        # The method of the plugin, on a client that cannot connect.
+        Mysql2::Client.define_singleton_method(:new) {|_opts| raise Mysql2::Error.new("Can't connect to MySQL server", nil, 2003, 'HY000') }
+        begin
+          return super(config, reconnect)
+        ensure
+          Mysql2::Client.singleton_class.send(:remove_method, :new)
+        end
+      end
+      client = FakeMysqlClient.new do |sql|
+        raise test.prepared_error if sql == 'SET @a = 1' && reopened && fail_reopened.call(poll)
+        rows = case sql
+               when /FROM users/ then (1..3).map {|id| {'id' => id, 'items' => 'SELECT name FROM item WHERE id = ${id}'} }
+               when /FROM item/ then [{'name' => 'n'}]
+               end
+        sessions.reverse.find {|_, p| p == poll }.first.close if close_after.call(poll, sql)
+        rows
+      end
+      sessions << [client, poll] unless reconnect
+      client
+    end
+    instance.define_singleton_method(:sleep) do |seconds|
+      slept << seconds
+      polls.size >= polls_count ? @running = false : polls << []
+    end
+    @polled_instance = instance
+    Timeout.timeout(10) { instance.poll(config) }
+    [polls, compared, sessions, slept]
+  end
+
+  # The server closes the connection of prepared_query while it is idle, such as when query takes longer than
+  # wait_timeout to return its first row. It is opened again before the nested queries, with prepared_query run on it,
+  # so all the rows are sent in every poll.
+  def test_connection_of_prepared_query_closed_while_idle_is_opened_again
+    polls, _, sessions, slept = run_polls_closing_idle_session(2, close_after: ->(_poll, sql) { sql =~ /FROM users/ })
+    assert_equal([[1, 2, 3], [1, 2, 3]], polls)
+    assert_equal([60, 60], slept)
+    assert_equal([], @polled_instance.log.out.logs.grep(/\[(warn|error)\]/))
+    nested = (1..3).map {|id| "SELECT name FROM item WHERE id = #{id}" }
+    assert_equal([['SET @a = 1'], ['SET @a = 1', *nested]] * 2, sessions.map {|client, _| client.queries })
+    assert_true(sessions.all? {|client, _| client.closed? })
+  end
+
+  # A connection of prepared_query that cannot be opened again, or on which prepared_query fails, is handled as a lost
+  # connection of prepared_query, whether enable_retry is set or not: the rest of the poll is skipped with one line
+  # without the message of MySQL, and the next poll does not compare its first row with the last row seen.
+  data('prepared_query fails' => [:prepared_query, 1, '1062 :sql_state=>23000', 3],
+       'connection fails without retry' => [:connect, 0, '2003 :sql_state=>HY000', 2],
+       'connection fails with retry' => [:connect, 1, '2003 :sql_state=>HY000', 2])
+  def test_failure_to_open_the_connection_of_prepared_query_again_skips_the_rest_of_the_poll(data)
+    failure, enable_retry, error, sessions_count = data
+    polls, compared, sessions, slept = run_polls_closing_idle_session(
+      2, close_after: ->(poll, sql) { poll == 1 && sql =~ /WHERE id = 1/ }, fail_reopened: ->(poll) { poll == 1 },
+      failure: failure, enable_retry: enable_retry)
+    assert_equal([[1], [1, 2, 3]], polls)
+    assert_equal([[1, nil], [1, nil], [2, 1], [3, 2]], compared)
+    assert_equal([60, 60], slept)
+    logs = @polled_instance.log.out.logs.grep(/\[(warn|error)\]/)
+    assert_equal(1, logs.size, logs.inspect)
+    assert_match(/\[error\]: mysql_replicator_multi: lost the connection of prepared_query; skipped the rest of this poll\. :setting_name=>users :errno=>#{error}$/, logs.first)
+    assert_equal(sessions_count, sessions.size)
+    assert_true(sessions.all? {|client, _| client.closed? })
+  end
+
   # The result of a query on a client that streams its results, which fails in the middle of its rows. The rest of the
   # rows are left unread, so the client is busy, until the result is freed.
   class FailingResult

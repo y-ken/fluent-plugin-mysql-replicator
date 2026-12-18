@@ -6,8 +6,8 @@ module Fluent::Plugin
 
     helpers :thread
 
-    # The connection of prepared_query was lost in the middle of a poll. It holds only the error number and the SQLSTATE:
-    # the message of MySQL can hold values of the rows.
+    # The connection of prepared_query was lost in the middle of a poll, or prepared_query failed on the connection opened
+    # again. It holds only the error number and the SQLSTATE: the message of MySQL can hold values of the rows.
     class PreparedSessionLost < StandardError
       attr_reader :errno, :sql_state
 
@@ -95,6 +95,8 @@ module Fluent::Plugin
         }
         primary_key = config['primary_key']
         json_columns = (config['json_columns'] || '').split(',').map(&:strip).reject(&:empty?)
+        # With a prepared_query that is not empty, the nested queries run in its session on nest_db.
+        session = !config['prepared_query'].to_s.strip.empty?
         previous_id = current_id = nil
         while @running
           rows_count = 0
@@ -132,6 +134,7 @@ module Fluent::Plugin
               end
               row.select {|k, v| v.to_s.strip.match(/^SELECT[^\$]+\$\{[^\}]+\}/i) }.each do |k, v|
                 row[k] = [] unless row[k].is_a?(Array)
+                nest_db = reopen_prepared_connection(nest_db, config) if session && !nest_db.ping
                 nest_query(nest_db, config, v.gsub(/\$\{([^\}]+)\}/) {|matched| row[$1].to_s}).each do |nest_row|
                   nest_row.each {|k, v| nest_row[k] = v.to_s if v.is_a?(Time) || v.is_a?(Date) || v.is_a?(BigDecimal)}
                   row[k] << nest_row
@@ -354,6 +357,26 @@ module Fluent::Plugin
       rescue Mysql2::Error => e
         raise "mysql_replicator_multi: #{e}"
       end
+    end
+
+    # The connection of prepared_query is idle until the first nested query of a poll, so the server can close it, such
+    # as when query takes longer than wait_timeout to return its first row. It is checked before each nested query, and
+    # a closed one is opened again with prepared_query, as mysql_replicator does. A failure to open the new connection or
+    # of prepared_query on it raises PreparedSessionLost, which skips the rest of the poll, whether enable_retry is set or
+    # not. get_origin_connection gives a failure to open as a RuntimeError with enable_retry 0, whose cause is the error.
+    def reopen_prepared_connection(nest_db, config)
+      nest_db.close
+      new_db = nil
+      begin
+        new_db = get_origin_connection(config, false)
+        run_prepared_query(new_db, config['prepared_query'])
+      rescue Mysql2::Error, RuntimeError => e
+        new_db.close if new_db
+        error = e.is_a?(Mysql2::Error) ? e : e.cause
+        raise unless error.is_a?(Mysql2::Error)
+        raise PreparedSessionLost.new(error)
+      end
+      new_db
     end
 
     # Runs a nested query on nest_db and reads its rows. With prepared_query, nest_db does not connect again, so a lost
