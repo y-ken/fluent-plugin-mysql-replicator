@@ -86,6 +86,7 @@ module Fluent::Plugin
         previous_id = current_id = nil
         while @running
           rows_count = 0
+          skipped_count = 0
           start_time = Time.now
           db = nil
           nest_db = nil
@@ -100,6 +101,12 @@ module Fluent::Plugin
             db.query(config['query']).each do |row|
               row.each {|k, v| row[k] = v.to_s if v.is_a?(Time) || v.is_a?(Date) || v.is_a?(BigDecimal)}
               parse_json_columns!(row, json_columns)
+              # A row without its primary key cannot be tracked, so it is skipped. previous_id stays at the row
+              # before it, so a row deleted next to it is still detected.
+              if row[primary_key].nil?
+                skipped_count += 1
+                next
+              end
               row.select {|k, v| v.to_s.strip.match(/^SELECT[^\$]+\$\{[^\}]+\}/i) }.each do |k, v|
                 row[k] = [] unless row[k].is_a?(Array)
                 nest_db.query(v.gsub(/\$\{([^\}]+)\}/) {|matched| row[$1].to_s}).each do |nest_row|
@@ -109,10 +116,6 @@ module Fluent::Plugin
               end
               current_id = row[primary_key]
               @mutex.synchronize {
-                if row[primary_key].nil?
-                  log.error "mysql_replicator_multi: missing primary_key. :setting_name=>#{config['name']} :primary_key=>#{primary_key}"
-                  break
-                end
                 detect_insert_update(config, row)
                 detect_delete(config, current_id, previous_id)
               }
@@ -121,6 +124,7 @@ module Fluent::Plugin
             end
           rescue Mysql2::Error => e
             raise e unless config['enable_retry'] == 1
+            previous_id = nil if rows_count > 0
 
             @mutex.synchronize {
               log.error "mysql_replicator_multi: failed due to an error caused by the database. :setting_name=>#{config['name']}"
@@ -131,6 +135,12 @@ module Fluent::Plugin
           ensure
             db.close if db
             nest_db.close if nest_db && !config['prepared_query'].nil?
+            # Logged here, so that the count is not lost when an error leaves the poll.
+            if skipped_count > 0
+              @mutex.synchronize {
+                log.error "mysql_replicator_multi: skipped #{skipped_count} rows without the primary key. :setting_name=>#{config['name']} :primary_key=>#{primary_key}"
+              }
+            end
           end
           elapsed_time = sprintf("%0.02f", Time.now - start_time)
           @mutex.synchronize {
@@ -167,7 +177,7 @@ module Fluent::Plugin
     end
 
     def get_stored_hash(setting_name, id)
-      query = "SELECT SQL_NO_CACHE setting_query_hash FROM hash_tables WHERE setting_query_pk = #{id.to_i} AND setting_name = '#{setting_name}'"
+      query = "SELECT SQL_NO_CACHE setting_query_hash FROM hash_tables WHERE setting_query_pk = #{id.to_i} AND setting_name = '#{escape_manager(setting_name)}'"
       row = @manager_db.query(query).first
       return row.nil? ? "" : row['setting_query_hash']
     end
@@ -186,7 +196,7 @@ module Fluent::Plugin
     end
 
     def collect_gap_ids(config, current_id, previous_id)
-      setting_name = config['name']
+      setting_name = escape_manager(config['name'])
       if (current_id - previous_id) > 1 && config['enable_loose_delete'] == 0
         query = "SELECT SQL_NO_CACHE setting_query_pk FROM hash_tables
           WHERE setting_name = '#{setting_name}'
@@ -219,12 +229,12 @@ module Fluent::Plugin
         # A row whose hash still waits in the buffer is not in hash_tables yet: the new hash goes to the buffer too, and
         # the INSERT writes the last one.
         return add_hash_table_buffer(opts[:setting_name], opts[:id], opts[:hash]) if buffered_hashes.include?([opts[:setting_name], opts[:id]])
-        query = "UPDATE hash_tables SET setting_query_hash = '#{opts[:hash]}' WHERE setting_name = '#{opts[:setting_name]}' AND setting_query_pk = '#{opts[:id]}'"
+        query = "UPDATE hash_tables SET setting_query_hash = '#{opts[:hash]}' WHERE setting_name = '#{escape_manager(opts[:setting_name])}' AND setting_query_pk = '#{escape_manager(opts[:id])}'"
       when :delete
         # A deleted row that comes back before the buffer is written is sent as an insert again, as it was before the
         # buffer was compared. Its tuple stays in the buffer, as before.
         opts[:ids].each {|id| buffered_hashes.delete([opts[:setting_name], id]) }
-        query = "DELETE FROM hash_tables WHERE setting_name = '#{opts[:setting_name]}' AND setting_query_pk IN(#{opts[:ids].join(',')})"
+        query = "DELETE FROM hash_tables WHERE setting_name = '#{escape_manager(opts[:setting_name])}' AND setting_query_pk IN(#{opts[:ids].join(',')})"
       end
       @manager_db.query(query) unless query.nil?
     end
@@ -238,7 +248,7 @@ module Fluent::Plugin
     end
 
     def add_hash_table_buffer(setting_name, id, hash)
-      @hash_table_bulk_insert << "('#{setting_name}','#{id}','#{hash}')"
+      @hash_table_bulk_insert << "('#{escape_manager(setting_name)}','#{escape_manager(id)}','#{hash}')"
       buffered_hashes[[setting_name, id]] = hash
       flush_hash_table if @hash_table_bulk_insert.size >= @bulk_insert_count
     end
@@ -247,6 +257,13 @@ module Fluent::Plugin
     # compared with them first, so that a new row is sent once, and not on each poll until the buffer is written.
     def buffered_hashes
       @buffered_hashes ||= {}
+    end
+
+    # A value written into the SQL of hash_tables, such as a primary key of a row or the name of a setting. It is
+    # escaped on the manager connection, so that a quote in it cannot end the string. The ids of the deletes are not
+    # escaped: they are read from hash_tables (an INT column) or counted between two of them.
+    def escape_manager(value)
+      @manager_db.escape(value.to_s)
     end
 
     def hash_table_flusher
@@ -314,7 +331,12 @@ module Fluent::Plugin
           :encoding => 'utf8',
           :reconnect => true,
           :stream => false,
-          :cache_rows => false
+          :cache_rows => false,
+          # escape_manager relies on backslash escapes. With NO_BACKSLASH_ESCAPES, Mysql2::Client#escape raises (as
+          # seen with mysql2 0.5.7 built against libmysqlclient 8.0), so the session drops it. The client library runs
+          # the init_command again each time it reconnects. SPACE(0) and not '', which is NULL with the
+          # EMPTY_STRING_IS_NULL of MariaDB and would clear the whole sql_mode.
+          :init_command => "SET SESSION sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', SPACE(0))"
         )
       rescue Mysql2::Error => e
         raise "mysql_replicator_multi: #{e}"
