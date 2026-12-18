@@ -226,9 +226,13 @@ class MysqlReplicatorInputTest < Test::Unit::TestCase
   # ones that did not are deleted.
   def test_rows_missing_after_an_empty_result_are_deleted
     rows = [{'id' => 1, 'name' => 'a'}, {'id' => 2, 'name' => 'b'}, {'id' => 3, 'name' => 'c'}]
-    _, empty, back = poll_tables(SIMPLE_CONFIG, rows, [], [rows[0]])
-    assert_equal([], empty)
-    assert_equal([['input.mysql.delete.id', {'id' => 2}], ['input.mysql.delete.id', {'id' => 3}]], back)
+    [1, 2].each do |gap|
+      _, *empty, back, same, all = poll_tables(SIMPLE_CONFIG, rows, *[[]] * gap, [rows[0]], [rows[0]], rows)
+      assert_equal([[]] * gap, empty)
+      assert_equal([['input.mysql.delete.id', {'id' => 2}], ['input.mysql.delete.id', {'id' => 3}]], back)
+      assert_equal([], same)
+      assert_equal([['input.mysql.insert.id', rows[1]], ['input.mysql.insert.id', rows[2]]], all)
+    end
   end
 
   # A LEFT JOIN, for example, can give a row whose primary key is NULL. The rows after it are still in the table.
