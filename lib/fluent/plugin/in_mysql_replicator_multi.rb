@@ -98,6 +98,7 @@ module Fluent::Plugin
         previous_id = current_id = nil
         while @running
           rows_count = 0
+          skipped_count = 0
           start_time = Time.now
           db = nil
           nest_db = nil
@@ -123,6 +124,12 @@ module Fluent::Plugin
             db.query(config['query']).each do |row|
               row.each {|k, v| row[k] = v.to_s if v.is_a?(Time) || v.is_a?(Date) || v.is_a?(BigDecimal)}
               parse_json_columns!(row, json_columns)
+              # A row without its primary key cannot be tracked, so it is skipped. previous_id stays at the row
+              # before it, so a row deleted next to it is still detected.
+              if row[primary_key].nil?
+                skipped_count += 1
+                next
+              end
               row.select {|k, v| v.to_s.strip.match(/^SELECT[^\$]+\$\{[^\}]+\}/i) }.each do |k, v|
                 row[k] = [] unless row[k].is_a?(Array)
                 nest_query(nest_db, config, v.gsub(/\$\{([^\}]+)\}/) {|matched| row[$1].to_s}).each do |nest_row|
@@ -132,10 +139,6 @@ module Fluent::Plugin
               end
               current_id = row[primary_key]
               @mutex.synchronize {
-                if row[primary_key].nil?
-                  log.error "mysql_replicator_multi: missing primary_key. :setting_name=>#{config['name']} :primary_key=>#{primary_key}"
-                  break
-                end
                 detect_insert_update(config, row)
                 detect_delete(config, current_id, previous_id)
               }
@@ -143,12 +146,9 @@ module Fluent::Plugin
               rows_count += 1
             end
           rescue PreparedSessionLost => e
-            # The rest of the poll is skipped, as when prepared_query fails. The next poll does not compare its first row
-            # with the last row seen here, which would make the rows after it look deleted. If this poll had rows, its
-            # first row already did that comparison with the poll before, and the rows that it added to hash_tables would
-            # look deleted if it were done again, so the next poll does not compare its first row at all; rows deleted
-            # at the end are found at the first row of the poll after it, where previous_id > current_id.
-            previous_id = nil unless rows_count.zero?
+            # The rest of the poll is skipped, as when prepared_query fails. previous_id is cleared as after any poll
+            # that fails after its rows (see the rescue below).
+            previous_id = nil if rows_count > 0
             db.close if db
             nest_db.close
             @mutex.synchronize {
@@ -158,6 +158,12 @@ module Fluent::Plugin
             next
           rescue Mysql2::Error => e
             raise e unless config['enable_retry'] == 1
+            # A poll that fails after its rows does not leave its last id: the next poll would compare its first row
+            # with it and take the rows after the failure as deleted. If this poll had rows, its first row already did
+            # that comparison with the poll before, so the next poll does not compare its first row at all; rows deleted
+            # at the end are found at the first row of the poll after it, where previous_id > current_id. A poll that
+            # fails before any row keeps previous_id, so the deletes after the last row of the poll before it are found.
+            previous_id = nil if rows_count > 0
 
             @mutex.synchronize {
               log.error "mysql_replicator_multi: failed due to an error caused by the database. :setting_name=>#{config['name']}"
@@ -168,6 +174,12 @@ module Fluent::Plugin
           ensure
             db.close if db
             nest_db.close if nest_db && !config['prepared_query'].nil?
+            # Logged here, so that the count is not lost when an error leaves the poll.
+            if skipped_count > 0
+              @mutex.synchronize {
+                log.error "mysql_replicator_multi: skipped #{skipped_count} rows without the primary key. :setting_name=>#{config['name']} :primary_key=>#{primary_key}"
+              }
+            end
           end
           elapsed_time = sprintf("%0.02f", Time.now - start_time)
           @mutex.synchronize {
