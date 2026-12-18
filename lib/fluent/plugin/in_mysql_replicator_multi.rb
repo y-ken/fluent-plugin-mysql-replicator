@@ -97,7 +97,6 @@ module Fluent::Plugin
         json_columns = (config['json_columns'] || '').split(',').map(&:strip).reject(&:empty?)
         previous_id = current_id = nil
         while @running
-          previous_id_at_start = previous_id
           rows_count = 0
           start_time = Time.now
           db = nil
@@ -148,8 +147,8 @@ module Fluent::Plugin
             # with the last row seen here, which would make the rows after it look deleted. If this poll had rows, its
             # first row already did that comparison with the poll before, and the rows that it added to hash_tables would
             # look deleted if it were done again, so the next poll does not compare its first row at all; rows deleted
-            # at the end are found at the end of the next poll.
-            previous_id = rows_count.zero? ? previous_id_at_start : nil
+            # at the end are found at the first row of the poll after it, where previous_id > current_id.
+            previous_id = nil unless rows_count.zero?
             db.close if db
             nest_db.close
             @mutex.synchronize {
