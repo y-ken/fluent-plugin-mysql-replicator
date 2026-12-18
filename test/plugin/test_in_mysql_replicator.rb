@@ -222,6 +222,19 @@ class MysqlReplicatorInputTest < Test::Unit::TestCase
     assert_equal(['SELECT name FROM item WHERE parent_id = 7'], clients.flat_map(&:queries).grep(/\ASELECT name/))
   end
 
+  # An empty result does not delete every row, but it must not drop the baseline either: when rows come back, the
+  # ones that did not are deleted.
+  def test_rows_missing_after_an_empty_result_are_deleted
+    rows = [{'id' => 1, 'name' => 'a'}, {'id' => 2, 'name' => 'b'}, {'id' => 3, 'name' => 'c'}]
+    [1, 2].each do |gap|
+      _, *empty, back, same, all = poll_tables(SIMPLE_CONFIG, rows, *[[]] * gap, [rows[0]], [rows[0]], rows)
+      assert_equal([[]] * gap, empty)
+      assert_equal([['input.mysql.delete.id', {'id' => 2}], ['input.mysql.delete.id', {'id' => 3}]], back)
+      assert_equal([], same)
+      assert_equal([['input.mysql.insert.id', rows[1]], ['input.mysql.insert.id', rows[2]]], all)
+    end
+  end
+
   # A LEFT JOIN, for example, can give a row whose primary key is NULL. The rows after it are still in the table.
   def test_row_with_null_primary_key_does_not_make_the_rows_after_it_deleted
     rows = [{'id' => 1, 'name' => 'a'}, {'id' => 2, 'name' => 'b'}, {'id' => 3, 'name' => 'c'}]
@@ -273,6 +286,23 @@ class MysqlReplicatorInputTest < Test::Unit::TestCase
     _, second, third = poll_tables(SIMPLE_CONFIG, [{'id' => 11}], skipped, [{'id' => 12}])
     assert_equal([['input.mysql.delete.id', {'id' => 11}]], second)
     assert_equal([['input.mysql.insert.id', {'id' => 12}]], third)
+  end
+
+  # A DATE, DATETIME, TIME or DECIMAL column comes as a Date, Time or BigDecimal, which MessagePack cannot pack. These
+  # values in the key of a delete are converted as in the row of the insert.
+  def test_delete_with_a_date_time_or_decimal_key_has_the_key_of_the_insert
+    conf = %[
+      tag         input.mysql.${event}.${primary_key}
+      query       SELECT price, day, at, name FROM t
+      primary_key price,day,at
+    ]
+    rows = [1, 2].map do |n|
+      {'price' => BigDecimal("#{n}.50"), 'day' => Date.new(2026, 1, n), 'at' => Time.utc(2026, 1, n, 9), 'name' => "r#{n}"}
+    end
+    inserted, _, deleted = poll_tables(conf, rows, [], [rows[0]])
+    key_of_insert = inserted.last.last.slice('price', 'day', 'at')
+    assert_equal([['input.mysql.delete.price,day,at', key_of_insert]], deleted)
+    assert_nothing_raised { deleted.last.last.to_msgpack }
   end
 
   # The id keeps the values from the database. Time#to_s drops the fraction of a second, so two rows whose keys differ

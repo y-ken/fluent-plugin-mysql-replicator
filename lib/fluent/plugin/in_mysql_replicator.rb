@@ -83,7 +83,9 @@ module Fluent::Plugin
         end
       end
       rows, @con = query(@query, @con)
+      result_empty = true
       rows.each do |row|
+        result_empty = false
         hash_input = row.flatten
         # The id keeps the values from the database. Converted or parsed values could make two ids one, as Time#to_s
         # drops the fraction of a second, and the JSON "abc" and a malformed abc both give abc.
@@ -122,7 +124,10 @@ module Fluent::Plugin
       if skipped_count > 0
         log.error "mysql_replicator: skipped #{skipped_count} rows without the primary key. :tag=>#{tag} :primary_key=>#{@primary_key.join(',')}"
       end
-      @ids = current_ids
+      # An empty result does not delete every row (see detect_deleted_ids). Keep the previous ids as the baseline, so
+      # that the rows that do not come back are deleted when the query returns rows again. This depends on the result,
+      # not on the ids: a result with rows replaces the baseline, even if none of its rows gave an id.
+      @ids = current_ids unless result_empty
       if @enable_delete
         # A result whose rows were all skipped is not an empty result, which deletes nothing: none of the rows of the
         # previous poll is in it, so they are all deleted.
@@ -131,6 +136,9 @@ module Fluent::Plugin
           hash_delete_by_list(@table_hash, deleted_ids)
           deleted_ids.each do |id|
             tag = format_tag(@tag, {:event => :delete})
+            # The comparison uses the raw ids. The record converts a Date, Time or BigDecimal as the rows above do, so
+            # that such a value is sent as the insert sent it, and the record can be packed with MessagePack.
+            id = id.map {|v| v.is_a?(Time) || v.is_a?(Date) || v.is_a?(BigDecimal) ? v.to_s : v }
             emit_record(tag, Hash[@primary_key.zip(id)])
           end
         end
@@ -161,6 +169,8 @@ module Fluent::Plugin
     # the old `[*1...current_ids.max]` range, which raised "bad value for range"
     # for non-integer primary keys and allocated a huge array (and emitted
     # phantom deletes) for large / sparse integer ids. (#42)
+    #
+    # An empty result is not taken as "every row was deleted", and nothing is reported.
     def detect_deleted_ids(previous_ids, current_ids)
       return [] if previous_ids.empty?
       return [] if current_ids.empty?
