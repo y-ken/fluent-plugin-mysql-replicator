@@ -121,9 +121,6 @@ module Fluent::Plugin
         rows_count += 1
       end
       @con.close
-      if skipped_count > 0
-        log.error "mysql_replicator: skipped #{skipped_count} rows without the primary key. :tag=>#{tag} :primary_key=>#{@primary_key.join(',')}"
-      end
       # An empty result does not delete every row (see detect_deleted_ids). Keep the previous ids as the baseline, so
       # that the rows that do not come back are deleted when the query returns rows again. This depends on the result,
       # not on the ids: a result with rows replaces the baseline, even if none of its rows gave an id.
@@ -145,6 +142,23 @@ module Fluent::Plugin
       end
       elapsed_time = sprintf("%0.02f", Time.now - start_time)
       log.info "mysql_replicator: finished execution :tag=>#{tag} :rows_count=>#{rows_count} :elapsed_time=>#{elapsed_time} sec"
+    rescue StandardError => e
+      # Such as a full buffer of the output, or a connection lost while the rows are read. The rest of the poll is
+      # skipped, without deletes, as the rows that it did not read cannot be told from deleted ones, and the next poll
+      # runs after the interval. The rows that this poll sent keep their hashes, and their ids join the ids of the
+      # previous poll, so that the next poll sends a row that changes again, and a delete for a row that is gone.
+      @ids = previous_ids | Array(current_ids).select {|id| @table_hash.include?(id) }
+      begin
+        @con.close if @con
+      rescue StandardError
+      end
+      log.error "mysql_replicator: skipped the rest of this poll, as it failed. The next poll runs after the interval. :tag=>#{@tag} error_class=#{e.class} error=#{e.message}"
+      log.error_backtrace e.backtrace
+    ensure
+      # In ensure, so that a poll that fails also logs the rows that it skipped before the failure.
+      if skipped_count > 0
+        log.error "mysql_replicator: skipped #{skipped_count} rows without the primary key. :tag=>#{tag} :primary_key=>#{@primary_key.join(',')}"
+      end
     end
 
     # Replaces each ${column} in a nested query with the value of that column in the row.
