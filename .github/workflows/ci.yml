@@ -7,19 +7,24 @@ on:
 
 jobs:
   unit:
-    name: Unit tests (Ruby ${{ matrix.ruby }}${{ matrix.json && format(', json {0}', matrix.json) || '' }})
+    name: Unit tests (Ruby ${{ matrix.ruby }}${{ matrix.json && format(', json {0}', matrix.json) || '' }}${{ matrix.fluentd && format(', Fluentd {0}', matrix.fluentd) || '' }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         ruby: ['3.2', '3.3', '3.4', '4.0']
         json: ['']
+        fluentd: ['']
         include:
           # json 2.10 to 2.x writes a binary string with a warning, where json 3 raises.
           - ruby: '3.4'
             json: '~> 2.21.0'
+          # The oldest Fluentd that the gemspec allows, on the oldest Ruby.
+          - ruby: '3.2'
+            fluentd: '1.13.2'
     env:
       JSON_VERSION: ${{ matrix.json }}
+      FLUENTD_VERSION: ${{ matrix.fluentd }}
     steps:
       - uses: actions/checkout@v5
       - name: Install MySQL client headers
@@ -29,6 +34,9 @@ jobs:
           ruby-version: ${{ matrix.ruby }}
           bundler-cache: true
       - run: bundle exec rake test
+      # The test helper loads Fluentd before the plugins, so the oldest Fluentd also loads each plugin on its own.
+      - if: matrix.fluentd != ''
+        run: bundle exec ruby -Ilib ci/verify_plugins_load.rb
 
   e2e:
     name: E2E replication (ES ${{ matrix.es_label }})
