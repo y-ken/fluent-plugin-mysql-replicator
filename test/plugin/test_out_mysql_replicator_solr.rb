@@ -57,6 +57,22 @@ class MysqlReplicatorSolrOutput < Test::Unit::TestCase
     assert_equal([{'delete' => 7}, {'commit' => {}}], @updates['mycore'].map {|body| JSON.parse(body) })
   end
 
+  # A composite primary key gives the values of its columns joined with ",", for an add and for a delete, so that rows
+  # that share one of the columns do not overwrite each other.
+  def test_composite_primary_key_gives_the_values_joined
+    stub_solr
+    d = create_driver
+    d.run do
+      d.feed('mycore.insert.tenant_id,id', Fluent::EventTime.now, {'tenant_id' => 10, 'id' => 7, 'name' => 'a'})
+      d.feed('mycore.insert.tenant_id,id', Fluent::EventTime.now, {'tenant_id' => 20, 'id' => 7, 'name' => 'b'})
+      d.feed('mycore.delete.tenant_id,id', Fluent::EventTime.now, {'tenant_id' => 10, 'id' => 7})
+      d.feed('mycore.delete.tenant_id,id', Fluent::EventTime.now, {'tenant_id' => nil, 'id' => 8})
+    end
+    bodies = @updates['mycore'].map {|body| JSON.parse(body) }
+    assert_equal([[{'tenant_id' => 10, 'id' => '10,7', 'name' => 'a'}], [{'tenant_id' => 20, 'id' => '20,7', 'name' => 'b'}], {'delete' => '10,7'}, {'commit' => {}}], bodies)
+    assert_equal(1, d.logs.grep(/\[warn\]: mysql_replicator_solr: a delete is skipped/).size)
+  end
+
   # A record whose tag does not match tag_format makes the chunk unrecoverable, so that Fluentd moves it to the backup
   # directory at once, instead of retrying it. Nothing of the chunk is sent, and the error names the tag, not the
   # contents of the records. (The test buffer throws the chunk away instead of writing a backup file.)
