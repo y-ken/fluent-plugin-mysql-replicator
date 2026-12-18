@@ -136,6 +136,9 @@ module Fluent::Plugin
           hash_delete_by_list(@table_hash, deleted_ids)
           deleted_ids.each do |id|
             tag = format_tag(@tag, {:event => :delete})
+            # The comparison uses the raw ids. The record converts a Date, Time or BigDecimal as the rows above do, so
+            # that such a value is sent as the insert sent it, and the record can be packed with MessagePack.
+            id = id.map {|v| v.is_a?(Time) || v.is_a?(Date) || v.is_a?(BigDecimal) ? v.to_s : v }
             emit_record(tag, Hash[@primary_key.zip(id)])
           end
         end

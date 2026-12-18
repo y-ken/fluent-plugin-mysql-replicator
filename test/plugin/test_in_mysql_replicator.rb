@@ -284,6 +284,23 @@ class MysqlReplicatorInputTest < Test::Unit::TestCase
     assert_equal([['input.mysql.insert.id', {'id' => 12}]], third)
   end
 
+  # A DATE, DATETIME, TIME or DECIMAL column comes as a Date, Time or BigDecimal, which MessagePack cannot pack. These
+  # values in the key of a delete are converted as in the row of the insert.
+  def test_delete_with_a_date_time_or_decimal_key_has_the_key_of_the_insert
+    conf = %[
+      tag         input.mysql.${event}.${primary_key}
+      query       SELECT price, day, at, name FROM t
+      primary_key price,day,at
+    ]
+    rows = [1, 2].map do |n|
+      {'price' => BigDecimal("#{n}.50"), 'day' => Date.new(2026, 1, n), 'at' => Time.utc(2026, 1, n, 9), 'name' => "r#{n}"}
+    end
+    inserted, _, deleted = poll_tables(conf, rows, [], [rows[0]])
+    key_of_insert = inserted.last.last.slice('price', 'day', 'at')
+    assert_equal([['input.mysql.delete.price,day,at', key_of_insert]], deleted)
+    assert_nothing_raised { deleted.last.last.to_msgpack }
+  end
+
   # The id keeps the values from the database. Time#to_s drops the fraction of a second, so two rows whose keys differ
   # only in it would become one row.
   def test_time_primary_keys_that_differ_in_a_fraction_of_a_second_stay_two_rows
