@@ -523,7 +523,7 @@ class MysqlReplicatorInputTest < Test::Unit::TestCase
   def test_connection_of_prepared_query_does_not_reconnect_and_does_not_wait
     instance = create_driver(PREPARED_CONFIG).instance
     slept = []
-    instance.define_singleton_method(:sleep) {|seconds| slept << seconds }
+    instance.define_singleton_method(:sleep) {|seconds| slept << seconds; raise 'slept' }
     options = []
     with_client_new(lambda {|opts| options << opts; :client }) do
       assert_equal(:client, instance.get_connection(true))
@@ -535,6 +535,15 @@ class MysqlReplicatorInputTest < Test::Unit::TestCase
       assert_raise(Mysql2::Error) { instance.get_connection(true) }
     end
     assert_equal([], slept)
+  end
+
+  # The connection of prepared_query is closed when the poller thread is killed while prepared_query runs, as at
+  # shutdown, which rescue does not catch.
+  def test_connection_of_prepared_query_is_closed_when_the_thread_is_killed
+    instance, _, clients = polling_instance(PREPARED_CONFIG) {|_sql| Thread.current.kill }
+    Thread.new { instance.open_prepared_connection }.join(10)
+    assert_equal(1, clients.size)
+    assert_true(clients.first.closed?)
   end
 
   def test_nested_query_uses_both_columns

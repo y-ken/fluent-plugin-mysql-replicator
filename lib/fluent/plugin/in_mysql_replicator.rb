@@ -160,13 +160,12 @@ module Fluent::Plugin
       @prepared_query.to_s.split(/;/).map(&:strip).reject(&:empty?).each do |statement|
         read_out_results(con, con.query(statement, cast: false))
       end
+      opened = true
       con
     rescue Mysql2::Error => e
-      con.close if con
       raise PreparedQueryError.new(e)
-    rescue Exception
-      con.close if con
-      raise
+    ensure
+      con.close if con && !opened
     end
 
     def read_out_results(con, result)
