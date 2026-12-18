@@ -288,9 +288,9 @@ class MysqlReplicatorInputTest < Test::Unit::TestCase
     instance.define_singleton_method(:get_connection) do |*args|
       open_client.call(*args).tap do |c|
         # The rows of the procedure, then its status, after the result of CALL itself.
-        c.define_singleton_method(:query) do |sql|
+        c.define_singleton_method(:query) do |sql, *options|
           raise Mysql2::Error, "Commands out of sync; you can't run this command now" unless more_results.empty?
-          super(sql).tap { more_results.push([{'ok' => 1}], []) if sql.start_with?('CALL') }
+          super(sql, *options).tap { more_results.push([{'ok' => 1}], []) if sql.start_with?('CALL') }
         end
         c.define_singleton_method(:ping) { super() && more_results.empty? }
       end
@@ -300,6 +300,32 @@ class MysqlReplicatorInputTest < Test::Unit::TestCase
     assert_equal(['CALL p_sel()', 'SELECT name FROM item WHERE parent_id = 1'], session.queries)
     assert_equal(2, clients.size)
     assert_equal(1, events.size)
+  end
+
+  # The values of the rows of prepared_query are not cast: one that cannot be, such as an invalid DATE, made
+  # prepared_query fail on every poll.
+  def test_prepared_query_does_not_convert_its_rows
+    conf = %[
+      tag            input.mysql.${event}.${primary_key}
+      prepared_query SELECT d FROM cfg
+      query          SELECT id, name FROM t
+    ]
+    instance, events, _ = polling_instance(conf) do |sql|
+      sql.start_with?('SELECT d') ? [{'d' => '2020-02-30'}] : [{'id' => 1, 'name' => 'a'}]
+    end
+    open_client = instance.method(:get_connection)
+    instance.define_singleton_method(:get_connection) do |*args|
+      open_client.call(*args).tap do |c|
+        # A client casts the values of a DATE column as its rows are read, unless the query has cast: false.
+        c.define_singleton_method(:query) do |sql, options = {}|
+          result = super(sql, options)
+          next result if options[:cast] == false || !sql.start_with?('SELECT d')
+          result.lazy.map {|row| row.transform_values {|v| Date.parse(v) } }
+        end
+      end
+    end
+    poll_once(instance)
+    assert_equal([['input.mysql.insert.id', {'id' => 1, 'name' => 'a'}]], events)
   end
 
   # A connection for the nested queries that is lost in the middle of a poll is opened again with prepared_query, and
@@ -497,7 +523,7 @@ class MysqlReplicatorInputTest < Test::Unit::TestCase
   def test_connection_of_prepared_query_does_not_reconnect_and_does_not_wait
     instance = create_driver(PREPARED_CONFIG).instance
     slept = []
-    instance.define_singleton_method(:sleep) {|seconds| slept << seconds }
+    instance.define_singleton_method(:sleep) {|seconds| slept << seconds; raise 'slept' }
     options = []
     with_client_new(lambda {|opts| options << opts; :client }) do
       assert_equal(:client, instance.get_connection(true))
@@ -509,6 +535,15 @@ class MysqlReplicatorInputTest < Test::Unit::TestCase
       assert_raise(Mysql2::Error) { instance.get_connection(true) }
     end
     assert_equal([], slept)
+  end
+
+  # The connection of prepared_query is closed when the poller thread is killed while prepared_query runs, as at
+  # shutdown, which rescue does not catch.
+  def test_connection_of_prepared_query_is_closed_when_the_thread_is_killed
+    instance, _, clients = polling_instance(PREPARED_CONFIG) {|_sql| Thread.current.kill }
+    Thread.new { instance.open_prepared_connection }.join(10)
+    assert_equal(1, clients.size)
+    assert_true(clients.first.closed?)
   end
 
   def test_change_between_null_and_empty_string_is_an_update

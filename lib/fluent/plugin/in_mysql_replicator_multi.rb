@@ -99,7 +99,6 @@ module Fluent::Plugin
         json_columns = (config['json_columns'] || '').split(',').map(&:strip).reject(&:empty?)
         previous_id = current_id = nil
         while @running
-          previous_id_at_start = previous_id
           rows_count = 0
           failed_nested_queries = Hash.new(0)
           start_time = Time.now
@@ -160,8 +159,8 @@ module Fluent::Plugin
             # with the last row seen here, which would make the rows after it look deleted. If this poll had rows, its
             # first row already did that comparison with the poll before, and the rows that it added to hash_tables would
             # look deleted if it were done again, so the next poll does not compare its first row at all; rows deleted
-            # at the end are found at the end of the next poll.
-            previous_id = rows_count.zero? ? previous_id_at_start : nil
+            # at the end are found at the first row of the poll after it, where previous_id > current_id.
+            previous_id = nil unless rows_count.zero?
             db.close if db
             nest_db.close
             @mutex.synchronize {
@@ -376,19 +375,23 @@ module Fluent::Plugin
 
     # Runs a nested query on nest_db and reads its rows. With prepared_query, nest_db does not connect again, so a lost
     # connection, also while the rows are read, raises PreparedSessionLost; connecting again would run the rest of the
-    # poll without the session.
+    # poll without the session. Freeing the result reads out the rest of its rows, so it is done before ping: rows left
+    # unread would make ping false on a live connection too, and another error would be taken as a lost session.
     def nest_query(nest_db, config, query)
-      nest_db.query(query).to_a
+      result = nest_db.query(query)
+      result.to_a
     rescue Mysql2::Error => e
+      result.free if result
       raise if config['prepared_query'].to_s.strip.empty? || nest_db.ping
       raise PreparedSessionLost.new(e)
     end
 
     # The results of a statement, such as a SELECT that sets a user variable or a CALL of a procedure that returns rows,
-    # are read out: the connection streams its results, and one left unread makes the next query on it fail.
+    # are read out: the connection streams its results, and one left unread makes the next query on it fail. Their values
+    # are thrown away, so they are not converted, which fails for a value such as an invalid DATE.
     def run_prepared_query(db, prepared_query)
       prepared_query.split(/;/).map(&:strip).reject(&:empty?).each do |query|
-        result = db.query(query)
+        result = db.query(query, cast: false)
         result.each {} if result
         while db.next_result
           more = db.store_result

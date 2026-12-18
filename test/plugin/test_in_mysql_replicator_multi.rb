@@ -203,6 +203,91 @@ class MysqlReplicatorMultiInputTest < Test::Unit::TestCase
     assert_match(/\[error\]: mysql_replicator_multi: lost the connection of prepared_query; skipped the rest of this poll\. :setting_name=>users :errno=>2013 :sql_state=>HY000$/, logs.first)
   end
 
+  # The result of a query on a client that streams its results, which fails in the middle of its rows. The rest of the
+  # rows are left unread, so the client is busy, until the result is freed.
+  class FailingResult
+    include Enumerable
+
+    def initialize(rows, error, &on_free)
+      @rows = rows
+      @error = error
+      @on_free = on_free
+    end
+
+    def each(&block)
+      @rows.each(&block)
+      raise @error
+    end
+
+    def free
+      @on_free.call
+    end
+  end
+
+  # A nested query that fails in the middle of its rows on a live connection is not taken as a lost session, as the
+  # rows left unread would make ping false: the error is handled as without prepared_query, and enable_retry is followed.
+  data(no_retry: 0, retry: 1)
+  def test_nested_query_failing_on_a_live_connection_follows_enable_retry(enable_retry)
+    instance = create_driver.instance
+    config = {
+      'name' => 'users', 'query' => 'SELECT id, items FROM users', 'prepared_query' => 'SET @a = 1',
+      'primary_key' => 'id', 'interval' => 60, 'retry_interval' => 30, 'json_columns' => nil,
+      'enable_delete' => 1, 'enable_loose_insert' => 1, 'enable_loose_delete' => 0, 'enable_retry' => enable_retry,
+    }
+    instance.instance_variable_set(:@mutex, Mutex.new)
+    instance.instance_variable_set(:@running, true)
+    emitted = []
+    slept = []
+    clients = []
+    instance.define_singleton_method(:emit_record) {|tag, record| emitted << record['id'] }
+    instance.define_singleton_method(:update_hashtable) {|_opts| }
+    instance.define_singleton_method(:get_origin_connection) do |_config, _reconnect = true|
+      busy = false
+      client = FakeMysqlClient.new do |sql|
+        case sql
+        when /FROM users/ then [{'id' => 1, 'items' => 'SELECT d FROM item WHERE id = ${id}'}]
+        when /FROM item/
+          busy = true
+          FailingResult.new([{'d' => '2001-01-01'}], Mysql2::Error.new("Invalid date in field 'd': 2001-00-01")) { busy = false }
+        end
+      end
+      client.define_singleton_method(:ping) { super() && !busy }
+      clients << client
+      client
+    end
+    instance.define_singleton_method(:sleep) do |seconds|
+      slept << seconds
+      @running = false if seconds == 60
+    end
+    Timeout.timeout(10) { instance.poll(config) }
+    assert_equal([], emitted)
+    logs = instance.log.out.logs.grep(/\[(warn|error)\]/)
+    assert_false(logs.any? {|line| line.include?('lost the connection') }, logs.inspect)
+    if enable_retry == 1
+      assert_match(/\[error\]: mysql_replicator_multi: failed due to an error caused by the database\. :setting_name=>users$/, logs.first)
+      assert_equal([30, 60], slept)
+    else
+      assert_match(/\[error\]: mysql_replicator_multi: failed to execute query\./, logs.first)
+      assert_equal([], slept)
+    end
+    assert_match(/\[error\]: error: Invalid date in field 'd': 2001-00-01$/, logs[1])
+    assert_true(clients.all?(&:closed?))
+  end
+
+  # The values of the rows of prepared_query are not cast: one that cannot be, such as an invalid DATE, made
+  # prepared_query fail on every poll.
+  def test_prepared_query_does_not_convert_its_rows
+    instance = create_driver.instance
+    client = FakeMysqlClient.new {|_sql| [{'d' => '2020-02-30'}] }
+    # A client casts the values of a DATE column as its rows are read, unless the query has cast: false.
+    client.define_singleton_method(:query) do |sql, options = {}|
+      result = super(sql, options)
+      options[:cast] == false ? result : result.lazy.map {|row| row.transform_values {|v| Date.parse(v) } }
+    end
+    instance.run_prepared_query(client, 'SELECT d FROM cfg')
+    assert_true(client.ping)
+  end
+
   # The connection of prepared_query is opened with reconnect off.
   def test_get_origin_connection_passes_reconnect
     instance = create_driver.instance

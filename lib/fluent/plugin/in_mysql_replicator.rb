@@ -194,20 +194,20 @@ module Fluent::Plugin
 
     # Opens a connection and runs the statements of prepared_query on it. The results of a statement, such as a SELECT
     # that sets a user variable or a CALL of a procedure that returns rows, are read out: the connection streams its
-    # results, and one left unread makes the next query on it fail. A failure to connect or of a statement, including a
+    # results, and one left unread makes the next query on it fail. Their values are thrown away, so they are not
+    # converted, which fails for a value such as an invalid DATE. A failure to connect or of a statement, including a
     # CALL that fails after its rows, closes the connection and raises PreparedQueryError, without waiting.
     def open_prepared_connection
       con = get_connection(true)
       @prepared_query.to_s.split(/;/).map(&:strip).reject(&:empty?).each do |statement|
-        read_out_results(con, con.query(statement))
+        read_out_results(con, con.query(statement, cast: false))
       end
+      opened = true
       con
     rescue Mysql2::Error => e
-      con.close if con
       raise PreparedQueryError.new(e)
-    rescue Exception
-      con.close if con
-      raise
+    ensure
+      con.close if con && !opened
     end
 
     def read_out_results(con, result)
