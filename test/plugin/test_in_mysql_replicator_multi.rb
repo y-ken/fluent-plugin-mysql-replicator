@@ -231,23 +231,26 @@ class MysqlReplicatorMultiInputTest < Test::Unit::TestCase
   end
 
   # The result of a query on a client that streams its results, which fails in the middle of its rows. The rest of the
-  # rows are left unread, so the client is busy, until the result is freed.
+  # rows are left unread, so the client is busy, until a second each reads them out, which calls the block. As the rest
+  # of the rows hold the same error, they can be read out only with cast: false.
   class FailingResult
     include Enumerable
 
-    def initialize(rows, error, &on_free)
+    def initialize(rows, error, &on_read_out)
       @rows = rows
       @error = error
-      @on_free = on_free
+      @on_read_out = on_read_out
+      @failed = false
     end
 
-    def each(&block)
+    def each(options = {}, &block)
+      if @failed
+        raise @error unless options[:cast] == false
+        return @on_read_out.call
+      end
+      @failed = true
       @rows.each(&block)
       raise @error
-    end
-
-    def free
-      @on_free.call
     end
   end
 
@@ -298,6 +301,46 @@ class MysqlReplicatorMultiInputTest < Test::Unit::TestCase
       assert_equal([], slept)
     end
     assert_match(/\[error\]: error: Invalid date in field 'd': 2001-00-01$/, logs[1])
+    assert_true(clients.all?(&:closed?))
+  end
+
+  # The connection of prepared_query lost while the rows of a nested query are read: reading out the rest of the rows
+  # fails too, and ping stays false, so it is taken as a lost session, and the rest of the poll is skipped with one line.
+  def test_connection_lost_while_the_rows_of_a_nested_query_are_read_skips_the_rest_of_the_poll
+    instance = create_driver.instance
+    config = {
+      'name' => 'users', 'query' => 'SELECT id, items FROM users', 'prepared_query' => 'SET @a = 1',
+      'primary_key' => 'id', 'interval' => 60, 'retry_interval' => 30, 'json_columns' => nil,
+      'enable_delete' => 1, 'enable_loose_insert' => 1, 'enable_loose_delete' => 0, 'enable_retry' => 0,
+    }
+    instance.instance_variable_set(:@mutex, Mutex.new)
+    instance.instance_variable_set(:@running, true)
+    emitted = []
+    slept = []
+    clients = []
+    lost = Mysql2::Error.new('Lost connection to server during query', nil, 2013, 'HY000')
+    instance.define_singleton_method(:emit_record) {|tag, record| emitted << record['id'] }
+    instance.define_singleton_method(:update_hashtable) {|_opts| }
+    instance.define_singleton_method(:get_origin_connection) do |_config, _reconnect = true|
+      client = FakeMysqlClient.new do |sql|
+        case sql
+        when /FROM users/ then [1, 2].map {|id| {'id' => id, 'items' => 'SELECT name FROM item WHERE id = ${id}'} }
+        when /FROM item/ then FailingResult.new([{'name' => 'n'}], lost) { clients.first.close; raise lost }
+        end
+      end
+      clients << client
+      client
+    end
+    instance.define_singleton_method(:sleep) do |seconds|
+      slept << seconds
+      @running = false
+    end
+    Timeout.timeout(10) { instance.poll(config) }
+    assert_equal([], emitted)
+    assert_equal([60], slept)
+    logs = instance.log.out.logs.grep(/\[(warn|error)\]/)
+    assert_equal(1, logs.size, logs.inspect)
+    assert_match(/\[error\]: mysql_replicator_multi: lost the connection of prepared_query; skipped the rest of this poll\. :setting_name=>users :errno=>2013 :sql_state=>HY000$/, logs.first)
     assert_true(clients.all?(&:closed?))
   end
 
