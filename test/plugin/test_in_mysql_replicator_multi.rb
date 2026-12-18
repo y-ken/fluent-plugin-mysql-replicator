@@ -30,6 +30,18 @@ class MysqlReplicatorMultiInputTest < Test::Unit::TestCase
     assert_equal 'replicator_manager', d.instance.manager_database
   end
 
+  # The values in the SQL of hash_tables are escaped with backslashes, so the manager session drops
+  # NO_BACKSLASH_ESCAPES. With it, Mysql2::Client#escape raises (as seen with mysql2 0.5.7 built against
+  # libmysqlclient 8.0). An init_command is sent again on each reconnect.
+  def test_manager_session_drops_no_backslash_escapes
+    options = nil
+    Mysql2::Client.define_singleton_method(:new) {|opts| options = opts }
+    create_driver.instance.send(:get_manager_connection)
+    assert_equal "SET SESSION sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', SPACE(0))", options[:init_command]
+  ensure
+    Mysql2::Client.singleton_class.send(:remove_method, :new)
+  end
+
   # Returns the plugin instance with a fake manager database, whose queries are answered by the block.
   def instance_with_manager(conf=CONFIG, &responder)
     instance = create_driver(conf).instance
@@ -56,6 +68,8 @@ class MysqlReplicatorMultiInputTest < Test::Unit::TestCase
   def run_polls(config, *tables, origin: nil, hash_tables: FakeHashTables.new)
     instance, manager = instance_with_manager(CONFIG + "bulk_insert_count 1\n") {|sql| hash_tables.call(sql) }
     instance.instance_variable_set(:@manager_db, manager)
+    # Another connection to the manager database, such as one that reads the deletes, sees the same hash_tables.
+    instance.define_singleton_method(:get_manager_connection) { FakeMysqlClient.new {|sql| hash_tables.call(sql) } }
     instance.instance_variable_set(:@mutex, Mutex.new)
     instance.instance_variable_set(:@running, true)
     instance.instance_variable_set(:@hash_table_bulk_insert, [])
@@ -89,6 +103,41 @@ class MysqlReplicatorMultiInputTest < Test::Unit::TestCase
 
   def deletes(events)
     events.select {|tag, _| tag.include?('.delete.') }.map {|_, record| record['id'] }
+  end
+
+  # A quote in the name of a setting or in a primary key is escaped in the SQL of hash_tables, so that it cannot end the
+  # string and add a row for another setting.
+  def test_values_in_the_sql_of_hash_tables_are_escaped
+    statements = []
+    hash_tables = lambda do |sql|
+      statements << sql
+      sql.include?('SELECT') && statements.any? {|q| q.start_with?('INSERT') } ? [{'setting_query_hash' => 'old'}] : []
+    end
+    id = "1','x'),('other','7"
+    run_polls(setting('name' => "bob's", 'enable_delete' => 0), [{'id' => id, 'name' => 'a'}], [{'id' => id, 'name' => 'b'}], hash_tables: hash_tables)
+    name, pk = Mysql2::Client.escape("bob's"), Mysql2::Client.escape(id)
+    insert, update = statements.grep(/\A(INSERT|UPDATE)/)
+    assert_match(/VALUES \('#{Regexp.escape(name)}','#{Regexp.escape(pk)}','\h+'\)/, insert)
+    assert_match(/WHERE setting_name = '#{Regexp.escape(name)}' AND setting_query_pk = '#{Regexp.escape(pk)}'\z/, update)
+    assert_true(statements.grep(/SELECT/).all? {|sql| sql.include?("setting_name = '#{name}'") }, statements.inspect)
+    # Escaped on the manager connection, which knows the character set of its session.
+    assert_include(@polled_instance.instance_variable_get(:@manager_db).escaped, id)
+    assert_empty(logs('error'))
+  end
+
+  # The name of a setting is escaped in the SQL that finds and removes the deleted rows, too.
+  def test_name_in_the_sql_of_deletes_is_escaped
+    statements = []
+    hash_tables = lambda do |sql|
+      statements << sql
+      sql.include?('setting_query_pk <') ? [{'setting_query_pk' => 2}] : []
+    end
+    events, = run_polls(setting('name' => "bob's"), users(1, 3), hash_tables: hash_tables)
+    name = Regexp.escape(Mysql2::Client.escape("bob's"))
+    assert_equal [2], deletes(events)
+    assert_match(/WHERE setting_name = '#{name}'\s+AND setting_query_pk > 1 AND setting_query_pk < 3\z/, statements.grep(/setting_query_pk </).first.to_s)
+    assert_match(/\ADELETE FROM hash_tables WHERE setting_name = '#{name}' AND setting_query_pk IN\(2\)\z/, statements.grep(/\ADELETE/).first.to_s)
+    assert_empty(logs('error'))
   end
 
   def test_run_polls_replicates_inserts_and_a_deleted_middle_row
