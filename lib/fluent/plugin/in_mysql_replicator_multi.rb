@@ -6,8 +6,8 @@ module Fluent::Plugin
 
     helpers :thread
 
-    # The connection of prepared_query was lost in the middle of a poll. It holds only the error number and the SQLSTATE:
-    # the message of MySQL can hold values of the rows.
+    # The connection of prepared_query was lost in the middle of a poll, or prepared_query failed on the connection opened
+    # again. It holds only the error number and the SQLSTATE: the message of MySQL can hold values of the rows.
     class PreparedSessionLost < StandardError
       attr_reader :errno, :sql_state
 
@@ -95,9 +95,12 @@ module Fluent::Plugin
         }
         primary_key = config['primary_key']
         json_columns = (config['json_columns'] || '').split(',').map(&:strip).reject(&:empty?)
+        # With a prepared_query that is not empty, the nested queries run in its session on nest_db.
+        session = !config['prepared_query'].to_s.strip.empty?
         previous_id = current_id = nil
         while @running
           rows_count = 0
+          skipped_count = 0
           start_time = Time.now
           db = nil
           nest_db = nil
@@ -123,8 +126,15 @@ module Fluent::Plugin
             db.query(config['query']).each do |row|
               row.each {|k, v| row[k] = v.to_s if v.is_a?(Time) || v.is_a?(Date) || v.is_a?(BigDecimal)}
               parse_json_columns!(row, json_columns)
+              # A row without its primary key cannot be tracked, so it is skipped. previous_id stays at the row
+              # before it, so a row deleted next to it is still detected.
+              if row[primary_key].nil?
+                skipped_count += 1
+                next
+              end
               row.select {|k, v| v.to_s.strip.match(/^SELECT[^\$]+\$\{[^\}]+\}/i) }.each do |k, v|
                 row[k] = [] unless row[k].is_a?(Array)
+                nest_db = reopen_prepared_connection(nest_db, config) if session && !nest_db.ping
                 nest_query(nest_db, config, v.gsub(/\$\{([^\}]+)\}/) {|matched| row[$1].to_s}).each do |nest_row|
                   nest_row.each {|k, v| nest_row[k] = v.to_s if v.is_a?(Time) || v.is_a?(Date) || v.is_a?(BigDecimal)}
                   row[k] << nest_row
@@ -132,10 +142,6 @@ module Fluent::Plugin
               end
               current_id = row[primary_key]
               @mutex.synchronize {
-                if row[primary_key].nil?
-                  log.error "mysql_replicator_multi: missing primary_key. :setting_name=>#{config['name']} :primary_key=>#{primary_key}"
-                  break
-                end
                 detect_insert_update(config, row)
                 detect_delete(config, current_id, previous_id)
               }
@@ -143,12 +149,9 @@ module Fluent::Plugin
               rows_count += 1
             end
           rescue PreparedSessionLost => e
-            # The rest of the poll is skipped, as when prepared_query fails. The next poll does not compare its first row
-            # with the last row seen here, which would make the rows after it look deleted. If this poll had rows, its
-            # first row already did that comparison with the poll before, and the rows that it added to hash_tables would
-            # look deleted if it were done again, so the next poll does not compare its first row at all; rows deleted
-            # at the end are found at the first row of the poll after it, where previous_id > current_id.
-            previous_id = nil unless rows_count.zero?
+            # The rest of the poll is skipped, as when prepared_query fails. previous_id is cleared as after any poll
+            # that fails after its rows (see the rescue below).
+            previous_id = nil if rows_count > 0
             db.close if db
             nest_db.close
             @mutex.synchronize {
@@ -158,6 +161,12 @@ module Fluent::Plugin
             next
           rescue Mysql2::Error => e
             raise e unless config['enable_retry'] == 1
+            # A poll that fails after its rows does not leave its last id: the next poll would compare its first row
+            # with it and take the rows after the failure as deleted. If this poll had rows, its first row already did
+            # that comparison with the poll before, so the next poll does not compare its first row at all; rows deleted
+            # at the end are found at the first row of the poll after it, where previous_id > current_id. A poll that
+            # fails before any row keeps previous_id, so the deletes after the last row of the poll before it are found.
+            previous_id = nil if rows_count > 0
 
             @mutex.synchronize {
               log.error "mysql_replicator_multi: failed due to an error caused by the database. :setting_name=>#{config['name']}"
@@ -168,6 +177,12 @@ module Fluent::Plugin
           ensure
             db.close if db
             nest_db.close if nest_db && !config['prepared_query'].nil?
+            # Logged here, so that the count is not lost when an error leaves the poll.
+            if skipped_count > 0
+              @mutex.synchronize {
+                log.error "mysql_replicator_multi: skipped #{skipped_count} rows without the primary key. :setting_name=>#{config['name']} :primary_key=>#{primary_key}"
+              }
+            end
           end
           elapsed_time = sprintf("%0.02f", Time.now - start_time)
           @mutex.synchronize {
@@ -344,15 +359,41 @@ module Fluent::Plugin
       end
     end
 
+    # The connection of prepared_query is idle until the first nested query of a poll, so the server can close it, such
+    # as when query takes longer than wait_timeout to return its first row. It is checked before each nested query, and
+    # a closed one is opened again with prepared_query, as mysql_replicator does. A failure to open the new connection or
+    # of prepared_query on it raises PreparedSessionLost, which skips the rest of the poll, whether enable_retry is set or
+    # not. get_origin_connection gives a failure to open as a RuntimeError with enable_retry 0, whose cause is the error.
+    def reopen_prepared_connection(nest_db, config)
+      nest_db.close
+      new_db = nil
+      begin
+        new_db = get_origin_connection(config, false)
+        run_prepared_query(new_db, config['prepared_query'])
+      rescue Mysql2::Error, RuntimeError => e
+        new_db.close if new_db
+        error = e.is_a?(Mysql2::Error) ? e : e.cause
+        raise unless error.is_a?(Mysql2::Error)
+        raise PreparedSessionLost.new(error)
+      end
+      new_db
+    end
+
     # Runs a nested query on nest_db and reads its rows. With prepared_query, nest_db does not connect again, so a lost
     # connection, also while the rows are read, raises PreparedSessionLost; connecting again would run the rest of the
-    # poll without the session. Freeing the result reads out the rest of its rows, so it is done before ping: rows left
-    # unread would make ping false on a live connection too, and another error would be taken as a lost session.
+    # poll without the session. After an error, the rest of the rows are read out before ping, without prepared_query
+    # too: rows left unread would make ping false on a live connection, and another error would be taken as a lost
+    # session. They are read with each, which lets the other threads run while it waits for them (free does not), and
+    # without cast, as the rest of the rows can hold values that cannot be cast too.
     def nest_query(nest_db, config, query)
       result = nest_db.query(query)
       result.to_a
     rescue Mysql2::Error => e
-      result.free if result
+      begin
+        result.each(cast: false) {} if result
+      rescue Mysql2::Error
+        # The rows cannot be read to the end. ping tells whether the connection is lost.
+      end
       raise if config['prepared_query'].to_s.strip.empty? || nest_db.ping
       raise PreparedSessionLost.new(e)
     end
