@@ -275,6 +275,26 @@ class MysqlReplicatorInputTest < Test::Unit::TestCase
     assert_equal([['input.mysql.insert.id', {'id' => 12}]], third)
   end
 
+  # The id keeps the values from the database. Time#to_s drops the fraction of a second, so two rows whose keys differ
+  # only in it would become one row.
+  def test_time_primary_keys_that_differ_in_a_fraction_of_a_second_stay_two_rows
+    conf = %[
+      tag         input.mysql.${event}.${primary_key}
+      query       SELECT created_at, name FROM t
+      primary_key created_at
+    ]
+    t = Time.utc(2026, 1, 1)
+    rows = [{'created_at' => t + 0.25, 'name' => 'a'}, {'created_at' => t + 0.5, 'name' => 'b'}]
+    first, second = poll_tables(conf, rows, rows)
+    assert_equal(['input.mysql.insert.created_at'] * 2, first.map(&:first))
+    assert_equal([], second)
+  end
+
+  def test_empty_result_deletes_nothing
+    _, second = poll_tables(SIMPLE_CONFIG, [{'id' => 1, 'name' => 'a'}], [])
+    assert_equal([], second)
+  end
+
   def test_nested_query_uses_both_columns
     conf = %[
       tag   input.mysql.${event}.${primary_key}
