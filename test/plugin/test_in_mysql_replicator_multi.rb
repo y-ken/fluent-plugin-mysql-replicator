@@ -139,4 +139,80 @@ class MysqlReplicatorMultiInputTest < Test::Unit::TestCase
     assert_match(/\ADELETE FROM hash_tables WHERE setting_name = '#{name}' AND setting_query_pk IN\(2\)\z/, statements.grep(/\ADELETE/).first.to_s)
     assert_empty(logs('error'))
   end
+
+  def test_run_polls_replicates_inserts_and_a_deleted_middle_row
+    first, second = run_polls(setting, users(1, 2, 3), users(1, 3))
+    assert_equal([1, 2, 3], first.map {|_, record| record['id'] })
+    assert_equal(['replicator.users.insert.id'] * 3, first.map(&:first))
+    assert_equal([2], deletes(second))
+  end
+
+  # A LEFT JOIN, for example, can give a row whose primary key is NULL. It is skipped, and the rows around it are
+  # still compared with each other, so a row deleted next to it is detected.
+  def test_row_with_null_primary_key_is_skipped_and_deletes_around_it_are_detected
+    _, second = run_polls(setting, users(1, 2, 3), users(1) + [{'id' => nil, 'name' => 'x'}] + users(3))
+    assert_equal([['replicator.users.delete.id', {'id' => 2}]], second)
+  end
+
+  # A row without its primary key is skipped before its nested queries, as MySQL rejects a nested query whose
+  # placeholder is empty, and the error would leave the poll before the rows after it.
+  def test_row_without_the_primary_key_runs_no_nested_query
+    nested = 'SELECT item FROM items WHERE user_id = ${id}'
+    table = [{'id' => nil, 'items' => nested}, {'id' => 1, 'items' => nested}]
+    origin = lambda do |sql|
+      raise Mysql2::Error, "You have an error in your SQL syntax near ''" if sql.end_with?('= ')
+      [{'item' => "item of #{sql[/\d+\z/]}"}]
+    end
+    first, = run_polls(setting('query' => 'SELECT id, items FROM users ORDER BY id'), table, origin: origin)
+    assert_equal([{'id' => 1, 'items' => [{'item' => 'item of 1'}]}], first.map(&:last))
+    assert_equal(1, logs('error').grep(/skipped 1 rows without the primary key/).size)
+  end
+
+  # One line for each poll that has such rows, not for each row, as a LEFT JOIN can give many such rows on every poll.
+  def test_rows_without_the_primary_key_are_logged_once_for_each_poll
+    table = [{'id' => nil, 'name' => 'x'}] + users(1) + [{'id' => nil, 'name' => 'y'}]
+    run_polls(setting, table, table, users(1))
+    skipped = logs('error').grep(/skipped/)
+    assert_equal(2, skipped.size)
+    skipped.each {|line| assert_match(/mysql_replicator_multi: skipped 2 rows without the primary key\. :setting_name=>users :primary_key=>id$/, line) }
+    assert_equal([1, 1, 1], logs('info').grep(/execution finished/).map {|line| line[/:rows_count=>(\d+)/, 1].to_i })
+  end
+
+  # The primary key can come from a JSON expression. Its JSON null becomes nil only when the column is parsed.
+  def test_row_whose_primary_key_is_the_json_null_is_skipped
+    first, = run_polls(setting('json_columns' => 'id'), users('1', 'null', '3'))
+    assert_equal([1, 3], first.map {|_, record| record['id'] })
+    assert_equal(1, logs('error').grep(/skipped 1 rows without the primary key/).size)
+  end
+
+  # With enable_retry 0, an error in the middle of the rows leaves the poll, and the rows skipped before it are
+  # logged all the same.
+  def test_rows_without_the_primary_key_are_logged_when_the_read_fails_after_them
+    table = Enumerator.new do |rows|
+      rows << {'id' => nil, 'name' => 'x'}
+      raise Mysql2::Error, 'Lost connection to MySQL server during query'
+    end
+    run_polls(setting, table)
+    assert_equal(1, logs('error').grep(/skipped 1 rows without the primary key/).size)
+    assert_equal(1, logs('error').grep(/Lost connection/).size)
+  end
+
+  # With enable_retry 1, the last id of a poll that fails in the middle is not compared with the next poll.
+  def test_poll_after_a_failed_poll_does_not_delete_the_rows_after_the_failure
+    null = [{'id' => nil, 'name' => 'x'}]
+    failing = Enumerator.new do |rows|
+      (null + users(1)).each {|row| rows << row }
+      raise Mysql2::Error, 'Lost connection to MySQL server during query'
+    end
+    _, _, third = run_polls(setting('enable_retry' => 1), null + users(1, 2, 3), failing, null + users(1, 2, 3))
+    assert_equal([], third)
+  end
+
+  # A poll that fails before it finishes a row with an id keeps previous_id, so the deletes after the last row of the
+  # poll before it are still found.
+  def test_poll_that_fails_before_any_row_keeps_previous_id
+    failing = Enumerator.new {|_| raise Mysql2::Error, 'Lost connection to MySQL server during query' }
+    *, last = run_polls(setting('enable_retry' => 1), users(1, 2, 3), users(1, 2), failing, users(1, 2))
+    assert_equal([3], deletes(last))
+  end
 end
